@@ -1,4 +1,4 @@
-# Tidal — Aegis Open-Loop Processor Suite (v8.5.0)
+# Tidal — Aegis Open-Loop Processor Suite (v8.5.1)
 
 Accounts, virtual cards, JIT card authorization, Interac / EFT / US ACH / internal rails,
 FINTRAC 24‑hour flags and a CSV ledger, running on **Cloudflare Workers + D1**:
@@ -260,5 +260,5 @@ TIDAL_URL=http://127.0.0.1:8787 TIDAL_API_KEY=... npm run smoke   # 30 end-to-en
 TIDAL_URL=http://127.0.0.1:8787 TIDAL_API_KEY=... npm run test:vopay   # 19 checks
 TIDAL_URL=... TIDAL_API_KEY=... COLUMN_WEBHOOK_SECRET=... ASA_SECRET=... EVENTS_SECRET=... PIN=... npm run test:column-lithic   # 63 checks (accounts are funded through the console)
 TIDAL_URL=... TIDAL_API_KEY=... PIN=... npm run test:providers   # 48 checks (console-stored credentials + funding lock)
-TIDAL_URL=... TIDAL_API_KEY=... PIN=... npm run test:pay2   # 56 checks (mock Pay2.House; .dev.vars needs PAY2_API_BASE=http://127.0.0.1:8803)
+TIDAL_URL=... TIDAL_API_KEY=... PIN=... npm run test:pay2   # 60 checks (mock Pay2.House; .dev.vars needs PAY2_API_BASE=http://127.0.0.1:8803)
 ```

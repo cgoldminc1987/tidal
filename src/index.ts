@@ -1,5 +1,5 @@
 /**
- * Tidal — Aegis Open-Loop Processor Suite v8.5.0 on Cloudflare Workers + D1.
+ * Tidal — Aegis Open-Loop Processor Suite v8.5.1 on Cloudflare Workers + D1.
  *
  * Port of the FastAPI app.py from the Aegis install script. Same models,
  * same field rules, same ledger semantics; SQLite → D1, httpx → fetch.
@@ -46,7 +46,7 @@ export interface Env {
 }
 
 const APP_TITLE = "Aegis Open-Loop Processor Suite";
-const APP_VERSION = "8.5.0";
+const APP_VERSION = "8.5.1";
 const FINTRAC_THRESHOLD_CENTS = 1_000_000; // $10,000 in 24h
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const UNLOCK_MAX_FAILURES = 5;
@@ -857,7 +857,9 @@ class Pay2Refused extends HttpError {
   }
 }
 
-async function pay2Call(env: Env, path: string, data: Record<string, unknown>): Promise<{ status: number; data: any; text: string }> {
+type Pay2Reply = { status: number; data: any; text: string; ray: string | null; mitigated: string | null };
+
+async function pay2Call(env: Env, path: string, data: Record<string, unknown>): Promise<Pay2Reply> {
   const token = await pay2Token(env, data);
   let r: Response;
   try {
@@ -877,18 +879,21 @@ async function pay2Call(env: Env, path: string, data: Record<string, unknown>): 
   } catch {
     /* non-JSON (for example a firewall page) */
   }
-  return { status: r.status, data: d, text };
+  return { status: r.status, data: d, text, ray: r.headers.get("cf-ray"), mitigated: r.headers.get("cf-mitigated") };
 }
 
 /** Success → the reply. A documented refusal → Pay2Refused. Anything we cannot read → ProviderUncertain (never a guess). */
-function pay2Check(res: { status: number; data: any; text: string }, what: string): any {
+function pay2Check(res: Pay2Reply, what: string): any {
   const d = res.data;
   if (res.status === 408 || res.status >= 500) throw new ProviderUncertain(`Pay2.House returned HTTP ${res.status} for ${what}`);
   if (res.status === 200 && d && d.status === "success") return d;
   const code = d && typeof d.code === "string" ? d.code : null;
   const msg = d && typeof d.msg === "string" ? d.msg.slice(0, 200) : "";
   if (res.status === 401 || res.status === 403 || res.status === 429) {
-    throw new Pay2Refused(code, res.status, res.status === 429 ? "rate limited, nothing was sent" : "access was denied before the request was processed (check the key, or whether Pay2.House's firewall is blocking this server)");
+    // Pay2.House's own JSON error (e.g. an account restriction) is passed through as it is, never relabelled as a firewall.
+    if (code) throw new Pay2Refused(code, res.status, msg ? `${code}: ${msg}` : code);
+    const where = [res.mitigated ? `cf-mitigated: ${res.mitigated}` : "", res.ray ? `Cloudflare Ray ID ${res.ray}` : ""].filter(Boolean).join(", ");
+    throw new Pay2Refused(null, res.status, (res.status === 429 ? "rate limited, nothing was sent" : "access was denied by something in front of the API (not a Pay2.House error message) before the request was processed") + (where ? ` (${where})` : ""));
   }
   if (code && PAY2_REFUSED.has(code)) throw new Pay2Refused(code, res.status, msg || code);
   if (res.status >= 400) throw new Pay2Refused(code, res.status, msg || `HTTP ${res.status}`);
@@ -1952,8 +1957,10 @@ async function testPay2(env: Env): Promise<ConnResult> {
     if (e instanceof ProviderUncertain) return /did not answer/.test(e.message) ? offline("pay2", "production", live_rail) : { provider: "pay2", state: "error", environment: "production", live_rail, detail: e.message };
     if (e instanceof Pay2Refused) {
       if (e.providerCode && PAY2_AUTH_CODES.has(e.providerCode)) return { provider: "pay2", state: "rejected", environment: "production", live_rail, detail: `Pay2.House rejected the signature or key (${e.providerCode}). Check the Key ID, API key and that the private key belongs to that key.` };
-      if (e.httpStatus === 401 || e.httpStatus === 403) return { provider: "pay2", state: "rejected", environment: "production", live_rail, detail: `Pay2.House refused access (HTTP ${e.httpStatus}) before checking the key. Its firewall may be blocking this server: ask Pay2.House support to allow it.` };
-      return { provider: "pay2", state: "error", environment: "production", live_rail, detail: `Pay2.House said ${e.providerCode ?? `HTTP ${e.httpStatus}`}${e.providerCode === "ACCOUNT_NOT_FOUND" ? `: it has no account ${acct} under this key.` : "."}` };
+      const said = String((e.detail as any)?.message ?? "").replace(/^Pay2\.House refused the request: /, "");
+      if ((e.httpStatus === 401 || e.httpStatus === 403) && !e.providerCode) return { provider: "pay2", state: "rejected", environment: "production", live_rail, detail: `HTTP ${e.httpStatus}: ${said}. If this is a firewall, ask Pay2.House support to allow requests from Cloudflare Workers and quote the Ray ID.` };
+      if (e.providerCode === "ACCOUNT_NOT_FOUND") return { provider: "pay2", state: "error", environment: "production", live_rail, detail: `Pay2.House has no account ${acct} under this key.` };
+      return { provider: "pay2", state: "error", environment: "production", live_rail, detail: `Pay2.House said ${said || e.providerCode || `HTTP ${e.httpStatus}`}${e.httpStatus && e.httpStatus !== 200 ? ` (HTTP ${e.httpStatus})` : ""}.` };
     }
     if (e instanceof HttpError) return { provider: "pay2", state: "error", environment: "production", live_rail, detail: typeof e.detail === "string" ? e.detail : e.message };
     throw e;

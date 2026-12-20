@@ -36,9 +36,11 @@ const server = http.createServer((req, res) => {
       if (c.wallet) Object.assign(st.wallet, c.wallet);
       if (c.flip) for (const t of st.transfers) if (t.transaction_number === c.flip.tn) t.transaction_status = c.flip.to;
       if (c.reset) { st.transfers = []; st.createCalls = 0; }
+      if ("gate" in c) st.gate = c.gate;
       return send(200, { ok: true, createCalls: st.createCalls, transfers: st.transfers.length });
     }
     if (req.url === "/__state") return send(200, { createCalls: st.createCalls, jwtOk: st.jwtOk, last: st.last, transfers: st.transfers });
+    if (st.gate) { res.writeHead(st.gate.status, { "Content-Type": st.gate.json ? "application/json" : "text/html", ...(st.gate.headers || {}) }); return res.end(st.gate.json ? JSON.stringify(st.gate.json) : st.gate.html); }
     const f = Object.fromEntries(new URLSearchParams(raw));
     const fail = (code, msg) => send(200, { status: "error", code, msg });
     if (req.method !== "POST" || !(req.headers["content-type"] || "").startsWith("application/x-www-form-urlencoded")) return send(415, { error: "form POST only" });
@@ -148,6 +150,21 @@ liveNow = true;
 r = await con("POST", "/v1/admin/providers/test", { provider: "pay2" });
 let t = r.body.results[0];
 ok(r.status === 200 && t.state === "connected" && t.live_rail === true && /P2U10000001/.test(t.detail) && /USD/.test(t.detail), "Test connection: key + signature accepted, account and currency shown", t);
+
+// A 403 that carries Pay2.House's own JSON error must be reported as that error, never relabelled as a firewall.
+await ctl({ gate: { status: 403, json: { status: "error", code: "SUBSCRIPTION_REQUIRED", msg: "Subscription fee is unpaid." } } });
+r = await con("POST", "/v1/admin/providers/test", { provider: "pay2" });
+t = r.body.results[0];
+ok(t.state === "error" && /SUBSCRIPTION_REQUIRED/.test(t.detail) && /Subscription fee is unpaid/.test(t.detail) && !/firewall/i.test(t.detail), "a 403 with Pay2.House's own message shows that message", t);
+// A 403 firewall page (no JSON) is reported as a block, with the Ray ID so Pay2.House support can find it.
+await ctl({ gate: { status: 403, html: "<html>Attention Required</html>", headers: { "cf-ray": "abc123def-IAD", "cf-mitigated": "challenge" } } });
+r = await con("POST", "/v1/admin/providers/test", { provider: "pay2" });
+t = r.body.results[0];
+ok(t.state === "rejected" && /abc123def-IAD/.test(t.detail) && /challenge/.test(t.detail) && /Cloudflare Workers/.test(t.detail), "a 403 firewall page is reported with its Ray ID", t);
+ok(!/Attention Required/.test(r.text), "the firewall page body is not echoed");
+await ctl({ gate: null });
+r = await con("POST", "/v1/admin/providers/test", { provider: "pay2" });
+ok(r.body.results[0].state === "connected", "back to connected once the gate is lifted", r.body.results[0]);
 ok((await mockState()).jwtOk >= 1 && !r.text.includes(API_KEY) && !r.text.includes("BEGIN") && !/balance/i.test(r.text), "mock verified the RS256 JWT; result has no key, PEM or balance");
 r = await api("POST", "/v1/admin/providers/test", {});
 ok(r.status === 403, "API-key callers cannot run connection tests");
