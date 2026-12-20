@@ -1,4 +1,4 @@
-# Tidal — Aegis Open-Loop Processor Suite (v8.5.1)
+# Tidal — Aegis Open-Loop Processor Suite (v8.5.2)
 
 Accounts, virtual cards, JIT card authorization, Interac / EFT / US ACH / internal rails,
 FINTRAC 24‑hour flags and a CSV ledger, running on **Cloudflare Workers + D1**:
@@ -164,6 +164,23 @@ What it does and does not do:
 
 Not built: Pay2.House payment links / deposits, their `Pay2-House-Signature` webhook, and card issuing.
 
+**Relay (only if Pay2.House blocks Cloudflare Workers).** If Test connection reports `HTTP 403 … something in
+front of the API (not a Pay2.House error message)` with a Cloudflare Ray ID, Pay2.House's own firewall is
+rejecting requests that come from Workers. The fix on their side is an allow rule; the fix on ours is
+`relay/pay2-relay`: a tiny forwarder you deploy on a host that is not Cloudflare Workers (a Supabase Edge
+Function, AWS Lambda, Deno Deploy, Cloud Run). Tidal still signs every request itself and hands the finished
+request to the relay, so **the relay holds no Pay2.House keys**: only a shared relay secret. It is not an open
+proxy: it needs that secret (constant-time check), forwards only the four API paths Tidal uses, accepts
+exactly one form shape (`sign_token` + `api_key`), talks to one upstream host, never follows redirects, never
+retries and never logs bodies. Deploy it (Supabase: `verify_jwt` **off**, secret `RELAY_SECRET` at least 24
+characters), then fill in the two optional fields on the Pay2.House card: **Relay address** (https on
+`supabase.co`, `on.aws`, `deno.dev` or `run.app`) and **Relay secret**. Notes: the relay sees your API key and
+each signed request, so only point Tidal at a relay you control; if the relay is down or unreachable, a transfer
+fails before anything is debited, and if it is cut mid-transfer the transfer stays `PENDING` as usual (no resend,
+use **Check pending transfers**). A free Supabase project pauses when idle, so check Test connection before
+relying on it.
+
+
 ### Getting VoPay
 
 VoPay issues an **Account ID, API key, shared secret and API host** after it approves your
@@ -261,4 +278,5 @@ TIDAL_URL=http://127.0.0.1:8787 TIDAL_API_KEY=... npm run test:vopay   # 19 chec
 TIDAL_URL=... TIDAL_API_KEY=... COLUMN_WEBHOOK_SECRET=... ASA_SECRET=... EVENTS_SECRET=... PIN=... npm run test:column-lithic   # 63 checks (accounts are funded through the console)
 TIDAL_URL=... TIDAL_API_KEY=... PIN=... npm run test:providers   # 48 checks (console-stored credentials + funding lock)
 TIDAL_URL=... TIDAL_API_KEY=... PIN=... npm run test:pay2   # 60 checks (mock Pay2.House; .dev.vars needs PAY2_API_BASE=http://127.0.0.1:8803)
+# Same suite through the relay (77 checks): add PAY2_RELAY_URL=http://127.0.0.1:8804/ and PAY2_RELAY_SECRET=relay-secret-for-tests-0123456789 to .dev.vars, then RELAY=1 …
 ```

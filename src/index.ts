@@ -1,5 +1,5 @@
 /**
- * Tidal — Aegis Open-Loop Processor Suite v8.5.1 on Cloudflare Workers + D1.
+ * Tidal — Aegis Open-Loop Processor Suite v8.5.2 on Cloudflare Workers + D1.
  *
  * Port of the FastAPI app.py from the Aegis install script. Same models,
  * same field rules, same ledger semantics; SQLite → D1, httpx → fetch.
@@ -43,10 +43,12 @@ export interface Env {
   PAY2_PRIVATE_KEY?: string;
   PAY2_ACCOUNT_NUMBER?: string;
   PAY2_API_BASE?: string;
+  PAY2_RELAY_URL?: string;
+  PAY2_RELAY_SECRET?: string;
 }
 
 const APP_TITLE = "Aegis Open-Loop Processor Suite";
-const APP_VERSION = "8.5.1";
+const APP_VERSION = "8.5.2";
 const FINTRAC_THRESHOLD_CENTS = 1_000_000; // $10,000 in 24h
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const UNLOCK_MAX_FAILURES = 5;
@@ -859,8 +861,59 @@ class Pay2Refused extends HttpError {
 
 type Pay2Reply = { status: number; data: any; text: string; ray: string | null; mitigated: string | null };
 
+/**
+ * Optional relay (relay/pay2-relay): when Pay2.House's firewall blocks Cloudflare Workers, the already-signed request
+ * is handed to a small forwarder running elsewhere. Anything the relay refuses on its own happened BEFORE forwarding
+ * (safe to treat as a refusal); anything we cannot read, or a relay that does not answer, is "unknown" (never resent).
+ */
+async function pay2ViaRelay(env: Env, url: string, path: string, form: string): Promise<Pay2Reply> {
+  const secret = env.PAY2_RELAY_SECRET?.trim();
+  if (!secret) throw new Pay2Refused("RELAY_NOT_CONFIGURED", 400, "a relay address is saved but its secret is not; nothing was sent");
+  let r: Response;
+  try {
+    r = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json", "x-relay-token": secret, "User-Agent": "Tidal-Pay2-Client/1.0" },
+      body: JSON.stringify({ path, form }),
+      redirect: "manual",
+      signal: AbortSignal.timeout(25_000),
+    });
+  } catch (e) {
+    throw new ProviderUncertain(`Pay2.House did not answer (relay: ${e instanceof Error ? e.name : "network error"})`);
+  }
+  const text = await r.text();
+  let env2: any = null;
+  try {
+    env2 = JSON.parse(text);
+  } catch {
+    /* not JSON */
+  }
+  if (r.status === 200 && env2 && env2.relay === "tidal-pay2/1" && Number.isInteger(env2.upstream_status) && typeof env2.text === "string") {
+    let d: any = null;
+    try {
+      d = JSON.parse(env2.text);
+    } catch {
+      /* non-JSON upstream body (for example a firewall page) */
+    }
+    return {
+      status: env2.upstream_status,
+      data: d,
+      text: env2.text,
+      ray: typeof env2.ray === "string" ? env2.ray : null,
+      mitigated: typeof env2.mitigated === "string" ? env2.mitigated : null,
+    };
+  }
+  if ([400, 401, 403, 404, 405, 413].includes(r.status)) {
+    const why = env2 && typeof env2.error === "string" ? `, ${env2.error}` : "";
+    throw new Pay2Refused("RELAY_REFUSED", r.status, `the relay refused the request (HTTP ${r.status}${why}) and nothing was sent to Pay2.House. Check the relay address and secret in Providers`);
+  }
+  throw new ProviderUncertain(`Pay2.House did not answer (the relay returned HTTP ${r.status})`);
+}
+
 async function pay2Call(env: Env, path: string, data: Record<string, unknown>): Promise<Pay2Reply> {
   const token = await pay2Token(env, data);
+  const relay = env.PAY2_RELAY_URL?.trim();
+  if (relay) return pay2ViaRelay(env, relay, path, new URLSearchParams({ sign_token: token, api_key: env.PAY2_API_KEY!.trim() }).toString());
   let r: Response;
   try {
     r = await fetch(`${pay2Base(env)}${path}`, {
@@ -1707,6 +1760,22 @@ const PROVIDER_FIELDS: Record<string, ProviderField> = {
   PAY2_API_KEY: { provider: "pay2", label: "API key", secret: true, check: NO_SPACE(8) },
   PAY2_PRIVATE_KEY: { provider: "pay2", label: "Private key (the PEM file from pay2.house/keys)", secret: true, multiline: true, check: PEM_KEY },
   PAY2_ACCOUNT_NUMBER: { provider: "pay2", label: "Pay2.House account to send from (P2U…)", secret: false, check: (v) => (PAY2_ACCOUNT_RE.test(v.toUpperCase()) ? null : "must look like P2U49984694") },
+  PAY2_RELAY_URL: {
+    provider: "pay2",
+    label: "Relay address (only if Pay2.House blocks Cloudflare Workers)",
+    secret: false,
+    check: (v) => {
+      try {
+        const u = new URL(v);
+        return u.protocol === "https:" && !u.username && !u.password && /(^|\.)(supabase\.co|on\.aws|deno\.dev|run\.app)$/i.test(u.hostname)
+          ? null
+          : "must be an https address on supabase.co, on.aws, deno.dev or run.app (use a Worker variable for anything else)";
+      } catch {
+        return "must be a URL";
+      }
+    },
+  },
+  PAY2_RELAY_SECRET: { provider: "pay2", label: "Relay secret (the token the relay was deployed with)", secret: true, check: NO_SPACE(24) },
   VOPAY_ACCOUNT_ID: { provider: "vopay", label: "Account ID", secret: false, check: NO_SPACE(1) },
   VOPAY_API_KEY: { provider: "vopay", label: "API key", secret: true, check: NO_SPACE(3) },
   VOPAY_SHARED_SECRET: { provider: "vopay", label: "Shared secret", secret: true, check: NO_SPACE(3) },
@@ -1952,13 +2021,13 @@ async function testPay2(env: Env): Promise<ConnResult> {
   try {
     const w = await pay2Wallet(env);
     if (w.deleted) return { provider: "pay2", state: "error", environment: "production", live_rail, detail: `Key accepted, but account ${acct} is deleted or blocked.` };
-    return { provider: "pay2", state: "connected", environment: "production", live_rail, detail: `Key accepted. Account ${acct} holds ${w.currency ?? "an unknown currency"}. Transfers to other Pay2.House accounts are switched on (there is no sandbox: a transfer moves real money).` };
+    return { provider: "pay2", state: "connected", environment: "production", live_rail, detail: `Key accepted. Account ${acct} holds ${w.currency ?? "an unknown currency"}. Transfers to other Pay2.House accounts are switched on${env.PAY2_RELAY_URL?.trim() ? ", sent through your relay" : ""} (there is no sandbox: a transfer moves real money).` };
   } catch (e) {
     if (e instanceof ProviderUncertain) return /did not answer/.test(e.message) ? offline("pay2", "production", live_rail) : { provider: "pay2", state: "error", environment: "production", live_rail, detail: e.message };
     if (e instanceof Pay2Refused) {
       if (e.providerCode && PAY2_AUTH_CODES.has(e.providerCode)) return { provider: "pay2", state: "rejected", environment: "production", live_rail, detail: `Pay2.House rejected the signature or key (${e.providerCode}). Check the Key ID, API key and that the private key belongs to that key.` };
       const said = String((e.detail as any)?.message ?? "").replace(/^Pay2\.House refused the request: /, "");
-      if ((e.httpStatus === 401 || e.httpStatus === 403) && !e.providerCode) return { provider: "pay2", state: "rejected", environment: "production", live_rail, detail: `HTTP ${e.httpStatus}: ${said}. If this is a firewall, ask Pay2.House support to allow requests from Cloudflare Workers and quote the Ray ID.` };
+      if ((e.httpStatus === 401 || e.httpStatus === 403) && !e.providerCode) return { provider: "pay2", state: "rejected", environment: "production", live_rail, detail: `HTTP ${e.httpStatus}: ${said}. If this is a firewall, ask Pay2.House support to allow requests from ${env.PAY2_RELAY_URL?.trim() ? "your relay host" : "Cloudflare Workers (or set up the relay)"} and quote the Ray ID.` };
       if (e.providerCode === "ACCOUNT_NOT_FOUND") return { provider: "pay2", state: "error", environment: "production", live_rail, detail: `Pay2.House has no account ${acct} under this key.` };
       return { provider: "pay2", state: "error", environment: "production", live_rail, detail: `Pay2.House said ${said || e.providerCode || `HTTP ${e.httpStatus}`}${e.httpStatus && e.httpStatus !== 200 ? ` (HTTP ${e.httpStatus})` : ""}.` };
     }

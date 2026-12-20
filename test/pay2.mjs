@@ -8,6 +8,7 @@
 // Nothing here touches the real Pay2.House or real money.
 import http from "node:http";
 import crypto from "node:crypto";
+import { handle as relayHandle } from "../relay/pay2-relay/handler.mjs";
 
 const BASE = (process.env.TIDAL_URL || "http://127.0.0.1:8787").replace(/\/$/, "");
 const KEY = process.env.TIDAL_API_KEY;
@@ -90,6 +91,29 @@ const server = http.createServer((req, res) => {
   });
 });
 await new Promise((r) => server.listen(8803, "127.0.0.1", r));
+
+// ───────── optional relay (RELAY=1): the real relay handler, served locally on :8804 in front of the mock ─────────
+// Run the whole suite in this mode with PAY2_RELAY_URL=http://127.0.0.1:8804/ and PAY2_RELAY_SECRET in .dev.vars.
+const RELAY = process.env.RELAY === "1";
+const RELAY_SECRET = "relay-secret-for-tests-0123456789";
+const relayCfg = { secret: RELAY_SECRET, upstream: "http://127.0.0.1:8803", timeoutMs: 5000 };
+let relayServer = null;
+const startRelay = () =>
+  new Promise((resolve) => {
+    relayServer = http.createServer((q, res) => {
+      const chunks = [];
+      q.on("data", (c) => chunks.push(c));
+      q.on("end", async () => {
+        const body = q.method === "GET" || q.method === "HEAD" ? undefined : Buffer.concat(chunks);
+        const out = await relayHandle(new Request("http://relay.local" + q.url, { method: q.method, headers: q.headers, body }), relayCfg);
+        res.writeHead(out.status, Object.fromEntries(out.headers));
+        res.end(await out.text());
+      });
+    });
+    relayServer.listen(8804, "127.0.0.1", resolve);
+  });
+const stopRelay = () => new Promise((resolve) => { relayServer.closeAllConnections?.(); relayServer.close(resolve); });
+if (RELAY) await startRelay();
 const ctl = (b) => fetch("http://127.0.0.1:8803/__ctl", { method: "POST", body: JSON.stringify(b) }).then((r) => r.json());
 const mockState = () => fetch("http://127.0.0.1:8803/__state").then((r) => r.json());
 
@@ -160,7 +184,7 @@ ok(t.state === "error" && /SUBSCRIPTION_REQUIRED/.test(t.detail) && /Subscriptio
 await ctl({ gate: { status: 403, html: "<html>Attention Required</html>", headers: { "cf-ray": "abc123def-IAD", "cf-mitigated": "challenge" } } });
 r = await con("POST", "/v1/admin/providers/test", { provider: "pay2" });
 t = r.body.results[0];
-ok(t.state === "rejected" && /abc123def-IAD/.test(t.detail) && /challenge/.test(t.detail) && /Cloudflare Workers/.test(t.detail), "a 403 firewall page is reported with its Ray ID", t);
+ok(t.state === "rejected" && /abc123def-IAD/.test(t.detail) && /challenge/.test(t.detail) && /Cloudflare Workers|your relay host/.test(t.detail), "a 403 firewall page is reported with its Ray ID", t);
 ok(!/Attention Required/.test(r.text), "the firewall page body is not echoed");
 await ctl({ gate: null });
 r = await con("POST", "/v1/admin/providers/test", { provider: "pay2" });
@@ -299,6 +323,66 @@ await con("POST", "/v1/admin/providers", { values: { PAY2_ACCOUNT_NUMBER: SENDER
 r = await con("POST", "/v1/admin/providers/test", {});
 ok(r.body.results.find((x) => x.provider === "pay2").state === "connected", "restored credentials connect again");
 
+// ── relay (only when the suite runs with RELAY=1: every Pay2.House call above already went through it)
+if (RELAY) {
+  console.log("\n— relay —");
+  const raw = async (headers, body, method = "POST") => {
+    const x = await fetch("http://127.0.0.1:8804/", { method, headers, body });
+    return { status: x.status, text: await x.text() };
+  };
+  const tok = { "x-relay-token": RELAY_SECRET, "Content-Type": "application/json" };
+  const goodForm = new URLSearchParams({ sign_token: "a.b.c", api_key: "x" }).toString();
+  const call = (o, h = tok) => raw(h, typeof o === "string" ? o : JSON.stringify(o));
+  let x = await call({ path: "/api/wallets/details", form: goodForm }, { "Content-Type": "application/json" });
+  ok(x.status === 401, "relay: no token → 401", x);
+  x = await call({ path: "/api/wallets/details", form: goodForm }, { ...tok, "x-relay-token": "wrong-token-wrong-token-wrong-token" });
+  ok(x.status === 401, "relay: wrong token → 401", x);
+  x = await raw(tok, undefined, "GET");
+  ok(x.status === 405, "relay: GET → 405", x);
+  x = await call({ path: "/api/cards/details", form: goodForm });
+  ok(x.status === 400 && /path_not_allowed/.test(x.text), "relay: only the four API paths Tidal uses are forwarded", x);
+  x = await call({ path: "https://evil.example/api/wallets", form: goodForm });
+  ok(x.status === 400, "relay: it cannot be pointed at another host", x);
+  x = await call({ path: "/api/wallets/details", form: goodForm + "&extra=1" });
+  ok(x.status === 400 && /form_not_allowed/.test(x.text), "relay: extra form fields are refused", x);
+  x = await call({ path: "/api/wallets/details", form: "sign_token=a.b.c" });
+  ok(x.status === 400, "relay: a form without api_key is refused", x);
+  x = await call("not json");
+  ok(x.status === 400, "relay: non-JSON body → 400", x);
+  x = await call({ path: "/api/wallets/details", form: "sign_token=" + "a".repeat(9000) + "&api_key=x" });
+  ok(x.status === 413, "relay: oversized request → 413", x);
+  x = await call({ path: "/api/wallets/details", form: goodForm });
+  const env2 = (() => { try { return JSON.parse(x.text); } catch { return {}; } })();
+  ok(x.status === 200 && env2.relay === "tidal-pay2/1" && env2.upstream_status === 200 && /INVALID_API_KEY/.test(env2.text), "relay: a valid call is forwarded and the upstream answer returned as is", x);
+  const savedSecret = relayCfg.secret;
+  relayCfg.secret = "";
+  x = await call({ path: "/api/wallets/details", form: goodForm });
+  ok(x.status === 503, "relay: with no secret configured it refuses everything", x);
+  relayCfg.secret = savedSecret;
+
+  // Tidal's side: relay refuses (its secret was rotated) → nothing was sent upstream, nothing debited
+  relayCfg.secret = "rotated-relay-secret-rotated-123456";
+  before = await bal(A);
+  const calls0 = (await mockState()).createCalls;
+  r = await con("POST", "/v1/admin/providers/test", { provider: "pay2" });
+  ok(r.body.results[0].state === "error" && /relay refused/i.test(r.body.results[0].detail) && /nothing was sent/.test(r.body.results[0].detail), "Tidal: relay token mismatch is reported as the relay refusing", r.body.results[0]);
+  r = await pay(A, RECIP, 100);
+  ok(r.status === 502 && (await bal(A)) === before && (await mockState()).createCalls === calls0, "Tidal: relay refusal → nothing debited, nothing sent to Pay2.House", r.body);
+  relayCfg.secret = savedSecret;
+
+  // relay down → unknown, nothing debited (the wallet lookup comes first)
+  await stopRelay();
+  r = await con("POST", "/v1/admin/providers/test", { provider: "pay2" });
+  ok(r.body.results[0].state === "offline", "Tidal: relay not answering → NO ANSWER", r.body.results[0]);
+  r = await pay(A, RECIP, 100);
+  ok(r.status === 502 && (await bal(A)) === before && (await mockState()).createCalls === calls0, "Tidal: relay down → nothing debited, nothing sent", r.body);
+  await startRelay();
+  r = await con("POST", "/v1/admin/providers/test", { provider: "pay2" });
+  ok(r.body.results[0].state === "connected" && /relay/.test(r.body.results[0].detail), "Tidal: relay back → connected, and says it is using the relay", r.body.results[0]);
+  r = await pay(A, RECIP, 100);
+  ok(r.status === 201 && r.body.status === "SETTLED", "Tidal: transfer through the relay settles", r.body);
+}
+
 // ── cleanup: clearing drops the rail
 r = await con("POST", "/v1/admin/providers/clear", { names: ["PAY2_PRIVATE_KEY"] });
 r = await req("GET", "/health");
@@ -309,4 +393,5 @@ await con("POST", "/v1/admin/providers/clear", { names: ["PAY2_KEY_ID", "PAY2_AP
 
 console.log(`\n${pass} passed, ${fail} failed`);
 server.close();
+relayServer?.close();
 process.exit(fail ? 1 : 0);
