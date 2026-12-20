@@ -93,6 +93,8 @@
   .card-visual .tag { position: absolute; top: 16px; right: 16px; }
   .card-visual .name { position: absolute; bottom: 18px; left: 20px; letter-spacing: 1px; text-transform: uppercase; font-size: 13px; }
   .note { font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .provClear { color: var(--bad); text-decoration: none; margin-left: 4px; }
+  .provClear:hover { text-decoration: underline; }
   .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
   .toolbar input, .toolbar select { width: auto; min-width: 180px; }
   #toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--panel2); border: 1px solid var(--line); padding: 10px 16px; border-radius: 10px; opacity: 0; transition: .2s; pointer-events: none; z-index: 20; }
@@ -138,6 +140,15 @@
         </div>
         <div class="panel"><h2>Recent ledger activity</h2><div class="scroll" id="recent"></div></div>
       </div>
+    </section>
+
+    <!-- Providers -->
+    <section data-tab="providers" class="hidden">
+      <div class="panel" style="margin-bottom:16px">
+        <h2>Provider credentials <span class="muted">— paste keys here instead of using wrangler</span></h2>
+        <div class="muted" style="font-size:13px">Values are encrypted in D1 and are never shown again (only the last 4 characters). A Worker secret with the same name always wins. Leave a field blank to keep what is stored. Rails flip from SIMULATED to LIVE as soon as their keys are complete, so start with sandbox keys.</div>
+      </div>
+      <div class="grid g2" id="provCards"></div>
     </section>
 
     <!-- Accounts -->
@@ -355,7 +366,7 @@
   $("#lockBtn").addEventListener("click", () => lock("Locked"));
 
   // ── tabs
-  const TABS = [["overview", "Overview"], ["accounts", "Accounts"], ["cards", "Cards"], ["pms", "Payment methods"], ["transfers", "Transfers & auth"], ["ledger", "Ledger"]];
+  const TABS = [["overview", "Overview"], ["accounts", "Accounts"], ["cards", "Cards"], ["pms", "Payment methods"], ["transfers", "Transfers & auth"], ["ledger", "Ledger"], ["providers", "Providers"]];
   $("#tabs").innerHTML = TABS.map(([k, l]) => `<button data-t="${k}">${l}</button>`).join("");
   const show = (t) => {
     $$("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.t === t));
@@ -509,6 +520,7 @@
       else if (t === "pms") await renderPms();
       else if (t === "transfers") { await loadAccounts(); await renderHealth(); }
       else if (t === "ledger") await renderLedger();
+      else if (t === "providers") { await renderProviders(); await renderHealth(); }
     } catch (e) { if (e.message !== "locked") console.error(e); }
   }
 
@@ -643,6 +655,55 @@
         <pre>curl -H "X-API-Key: ${esc(k)}" ${esc(location.origin)}/v1/accounts</pre>`);
     } catch (err) { if (err.message !== "locked") resultBox($("#rKey"), false, esc(err.message)); }
     finally { e.target.disabled = false; }
+  });
+
+
+  // ── providers
+  const PROV = {
+    column: { title: "Column — US ACH (USD)", help: "Use a <b>test_</b> key first: a <b>live_</b> key makes ACH real immediately. Add a webhook endpoint in Column pointing at the URL below and paste its signing secret.", hooks: [["Webhook URL", "/webhooks/column"]] },
+    lithic: { title: "Lithic — cards", help: "The API key issues and freezes cards. The ASA secret lets this ledger approve or decline each purchase — <b>enrolling Tidal as the ASA endpoint replaces any existing one on that Lithic program</b>, so use a dedicated program or sandbox.", hooks: [["ASA endpoint", "/webhooks/lithic/asa"], ["Events webhook", "/webhooks/lithic/events"]] },
+    vopay: { title: "VoPay — Interac & CAD EFT", help: "VoPay issues all four values after it approves your account. The host must be the https://….vopay.com host it gave you.", hooks: [] },
+  };
+  const srcChip = (f) => f.source === "worker" ? `<span class="chip c-info" title="Set as a Worker secret/variable">WORKER SECRET</span>` + (f.console_value_shadowed ? ` <span class="chip c-warn" title="A console value is stored but ignored while the Worker secret exists">console value ignored</span>` : "")
+    : f.source === "console" ? `<span class="chip c-good">SAVED</span> <span class="mono dim">${esc(f.hint)}</span>` : `<span class="chip c-mute">NOT SET</span>`;
+  async function renderProviders() {
+    const r = await api("/v1/admin/providers");
+    if (!r.ok) { $("#provCards").innerHTML = `<div class="panel">${esc(errText(r.body))}</div>`; return; }
+    $("#provCards").innerHTML = Object.entries(PROV).map(([id, p]) => {
+      const fields = r.body.fields.filter((f) => f.provider === id);
+      return `<div class="panel"><h2>${esc(p.title)}</h2><div class="note" style="margin:0 0 6px">${p.help}</div>
+        ${p.hooks.map(([l, path]) => `<div class="note">${esc(l)}: <span class="mono copy" data-copy="${esc(location.origin + path)}">${esc(location.origin + path)}</span></div>`).join("")}
+        <form data-prov="${id}" autocomplete="off">
+          ${fields.map((f) => `<label>${esc(f.label)} <span class="dim mono">${esc(f.name)}</span> ${srcChip(f)}${f.source === "console" ? ` <a href="#" class="provClear" data-name="${esc(f.name)}" style="font-size:11px">clear</a>` : ""}</label>
+            <input name="${esc(f.name)}" type="${f.secret ? "password" : "text"}" autocomplete="off" spellcheck="false" placeholder="${f.source ? "paste to replace" : "paste here"}">`).join("")}
+          <button class="btn full" style="margin-top:12px">Save ${esc(p.title.split(" — ")[0])}</button>
+        </form><div class="provOut"></div></div>`;
+    }).join("");
+  }
+  $("#provCards").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const form = e.target, out = $(".provOut", form.parentElement), values = formData(form);
+    if (!Object.values(values).some(Boolean)) return resultBox(out, false, "Nothing to save: paste at least one value.");
+    const btn = $("button", form); btn.disabled = true;
+    try {
+      const r = await api("/v1/admin/providers", { method: "POST", body: JSON.stringify({ values }) });
+      if (r.ok) {
+        await renderProviders(); await renderHealth();
+        const o = $(`form[data-prov="${form.dataset.prov}"]`).parentElement.querySelector(".provOut");
+        resultBox(o, true, `Saved ${esc(r.body.saved.join(", "))}.${r.body.shadowed_by_worker_secret.length ? ` <span class="chip c-warn">${esc(r.body.shadowed_by_worker_secret.join(", "))} ignored: Worker secret takes precedence</span>` : ""}`);
+      } else {
+        const pr = r.body?.detail?.problems;
+        resultBox(out, false, pr ? Object.entries(pr).map(([k, v]) => `<span class="mono">${esc(k)}</span> ${esc(v)}`).join("<br>") : esc(errText(r.body)));
+      }
+    } catch (err) { if (err.message !== "locked") resultBox(out, false, esc(err.message)); }
+    finally { btn.disabled = false; }
+  });
+  $("#provCards").addEventListener("click", async (e) => {
+    const a = e.target.closest(".provClear"); if (!a) return;
+    e.preventDefault();
+    if (!confirm(`Remove the saved ${a.dataset.name}? The rail drops back to simulated if it was needed.`)) return;
+    const r = await api("/v1/admin/providers/clear", { method: "POST", body: JSON.stringify({ names: [a.dataset.name] }) });
+    if (r.ok) { await renderProviders(); await renderHealth(); toast("Cleared"); } else toast("Clear failed");
   });
 
   $("#ledgerFilter").addEventListener("change", renderLedger);

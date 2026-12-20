@@ -44,11 +44,24 @@ are written as Worker secrets (a value you pass replaces the stored one; unset v
 | Bank EFT (CAD payout) | Same four VoPay values | `AEGIS_EFT_BRIDGE`: simulated. Recipients on this ledger always settle as book transfers |
 | Internal instant | Always live, as a book transfer on this ledger | — |
 
+### Adding provider keys: paste them in the console
+
+Unlock the console and open the **Providers** tab. Paste the Column, Lithic or VoPay values and press
+Save; a rail flips to LIVE as soon as its keys are complete. Values are encrypted in D1 (AES-GCM, key
+derived from the vault key), are never shown again (only the last 4 characters), can be cleared at any
+time, and the endpoints are console-session only: an API key cannot read or change them. A Worker
+secret/variable with the same name always wins over a console value. Rotating `VAULT_KEY` makes the
+stored values unreadable (they count as not set until re-entered). The console only accepts a VoPay
+host under `vopay.com`; use a Worker variable for anything else. Anyone who can unlock the console
+can change these, so use a PIN you have not shared.
+
+Prefer a terminal? `npx wrangler secret put <NAME>` does the same thing.
+
 ### Column (US ACH, USD)
 
 `ACH_US` sends an ACH **credit** from your Column bank account to a US account. Recipient format
 is `<9-digit ABA>-<account number>` (the ABA checksum is validated); the source Tidal account must
-be USD. Add the secrets yourself (never paste keys into a chat or commit them):
+be USD. Add the values in the console's Providers tab, or as Worker secrets (never paste keys into a chat or commit them):
 
 ```bash
 npx wrangler secret put COLUMN_API_KEY            # test_… = sandbox, live_… = production
@@ -147,6 +160,7 @@ All `/v1` endpoints need the `X-API-Key` header (or the console's PIN session).
 | POST | `/v1/cards/status` | `card_id`, `status` ACTIVE\|FROZEN |
 | POST | `/v1/auth/jit` | `idempotency_key`, `pan`, `exp_month`, `exp_year`, `cvc`, `pin?`, `amount_cents`, `merchant_name?` |
 | POST | `/v1/transfers` | `idempotency_key`, `from_account_number`, `rail` INTERNAL_INSTANT\|INTERAC_ETRANSFER\|BANK_EFT\|ACH_US, `recipient`, `amount_cents`, `recipient_name?`, `security_question?`, `security_answer?`, `account_type?` checking\|savings, `entry_class_code?` PPD\|CCD, `memo?` |
+| GET/POST | `/v1/admin/providers` · `/v1/admin/providers/clear` | Console session only: list credential sources, save `{values: {NAME: value}}`, clear `{names: []}`. Values are never returned |
 | POST | `/webhooks/column` · `/webhooks/lithic/asa` · `/webhooks/lithic/events` | Provider-signed (no API key); disabled until the matching secret is set |
 | GET | `/v1/transfers` | `?account_number=&limit=` |
 | GET | `/v1/ledger/export.csv` | `?fintrac=1` for flagged rows only |
@@ -175,4 +189,5 @@ TIDAL_URL=http://127.0.0.1:8787 TIDAL_API_KEY=... npm run smoke   # 30 end-to-en
 # Provider rails against local mocks (the header of each file lists the .dev.vars it needs):
 TIDAL_URL=http://127.0.0.1:8787 TIDAL_API_KEY=... npm run test:vopay   # 15 checks
 TIDAL_URL=... TIDAL_API_KEY=... COLUMN_WEBHOOK_SECRET=... ASA_SECRET=... EVENTS_SECRET=... npm run test:column-lithic   # 60 checks
+TIDAL_URL=... TIDAL_API_KEY=... PIN=... npm run test:providers   # 25 checks (console-stored credentials)
 ```

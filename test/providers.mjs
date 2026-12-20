@@ -1,0 +1,108 @@
+// Console-managed provider credentials: paste keys in the console API instead of `wrangler secret put`.
+//   .dev.vars needs: GATEWAY_API_KEY, UI_LOCK_PIN=123456, COLUMN_API_BASE=http://127.0.0.1:8801,
+//                    COLUMN_WEBHOOK_SECRET=env_wh_secret   (a Worker-level value, to prove it wins over the console)
+//   npx wrangler dev   then:
+//   TIDAL_URL=http://127.0.0.1:8787 TIDAL_API_KEY=<GATEWAY_API_KEY> PIN=123456 node test/providers.mjs
+import http from "node:http";
+import crypto from "node:crypto";
+
+const BASE = (process.env.TIDAL_URL || "http://127.0.0.1:8787").replace(/\/$/, "");
+const KEY = process.env.TIDAL_API_KEY;
+const PIN = process.env.PIN || "123456";
+if (!KEY) throw new Error("TIDAL_API_KEY is required");
+const SECRET_KEY = "test_consolekey1234";
+const ENV_WH = "env_wh_secret";
+
+// Mock Column that only accepts the key pasted into the console.
+const seen = [];
+const mock = http.createServer((req, res) => {
+  let raw = "";
+  req.on("data", (c) => (raw += c));
+  req.on("end", () => {
+    seen.push({ auth: req.headers.authorization, body: raw ? JSON.parse(raw) : null });
+    const reply = (st, b) => { res.writeHead(st, { "Content-Type": "application/json" }); res.end(JSON.stringify(b)); };
+    if (req.headers.authorization !== "Basic " + Buffer.from(":" + SECRET_KEY).toString("base64")) return reply(401, { code: "unauthorized", message: "bad key" });
+    reply(200, { id: "acht_console_1", status: "INITIATED", idempotency_key: req.headers["idempotency-key"] });
+  });
+});
+await new Promise((r) => mock.listen(8801, "127.0.0.1", r));
+
+let pass = 0, fail = 0;
+const ok = (c, l, x) => { if (c) { pass++; console.log(`  ✓ ${l}`); } else { fail++; console.log(`  ✗ ${l}`, x !== undefined ? JSON.stringify(x) : ""); } };
+const req = async (method, path, { body, headers } = {}) => {
+  const r = await fetch(BASE + path, { method, headers: { "Content-Type": "application/json", ...headers }, body: body ? JSON.stringify(body) : undefined });
+  const text = await r.text();
+  let json = null; try { json = JSON.parse(text); } catch { /* */ }
+  return { status: r.status, body: json, text };
+};
+const apiKey = (m, p, body) => req(m, p, { body, headers: { "X-API-Key": KEY } });
+
+console.log(`Provider credentials test → ${BASE}`);
+const unlock = await req("POST", "/ui/unlock", { body: { pin: PIN } });
+ok(unlock.status === 200 && unlock.body.token, "console unlocks with the PIN");
+const sess = { Authorization: "Bearer " + unlock.body.token };
+const con = (m, p, body) => req(m, p, { body, headers: sess });
+
+let r = await apiKey("GET", "/v1/admin/providers");
+ok(r.status === 403, "API-key callers cannot read or change provider credentials", r.status);
+r = await req("GET", "/v1/admin/providers");
+ok(r.status === 401, "unauthenticated callers are rejected");
+
+r = await con("GET", "/v1/admin/providers");
+const by = (b) => Object.fromEntries(b.fields.map((f) => [f.name, f]));
+ok(r.status === 200 && Object.values(by(r.body)).filter((f) => f.source === "console").length === 0, "nothing stored initially");
+ok(by(r.body).COLUMN_WEBHOOK_SECRET.source === "worker", "Worker-level value is reported as source=worker");
+r = await req("GET", "/health");
+ok(r.body.rails.ach_us.simulated === true, "ACH is simulated before any key is pasted");
+
+r = await con("POST", "/v1/admin/providers", { values: { COLUMN_API_KEY: "abc", COLUMN_BANK_ACCOUNT_ID: "bacc_console" } });
+ok(r.status === 422 && r.body.detail.problems.COLUMN_API_KEY, "bad key format rejected with the reason", r.body);
+r = await con("GET", "/v1/admin/providers");
+ok(by(r.body).COLUMN_BANK_ACCOUNT_ID.source === null, "all-or-nothing: valid fields in a rejected request are not saved");
+r = await con("POST", "/v1/admin/providers", { values: { NOT_A_FIELD: "x" } });
+ok(r.status === 422, "unknown credential names rejected");
+r = await con("POST", "/v1/admin/providers", { values: { VOPAY_API_BASE: "https://evil.example.com" } });
+ok(r.status === 422, "VoPay host outside vopay.com rejected from the console");
+r = await con("POST", "/v1/admin/providers", { values: { LITHIC_ASA_SECRET: "whsec_not base64!" } });
+ok(r.status === 422, "malformed whsec_ secret rejected");
+
+r = await con("POST", "/v1/admin/providers", { values: { COLUMN_API_KEY: SECRET_KEY, COLUMN_BANK_ACCOUNT_ID: "bacc_console", COLUMN_WEBHOOK_SECRET: "console_wh_secret", VOPAY_API_KEY: "" } });
+ok(r.status === 200 && r.body.saved.includes("COLUMN_API_KEY") && !r.body.saved.includes("VOPAY_API_KEY"), "valid values saved, blanks skipped", r.body);
+ok(r.body.shadowed_by_worker_secret?.includes("COLUMN_WEBHOOK_SECRET"), "console value for a Worker-set name is flagged as ignored", r.body);
+ok(!r.text.includes(SECRET_KEY), "save response does not echo the key");
+
+r = await con("GET", "/v1/admin/providers");
+ok(by(r.body).COLUMN_API_KEY.source === "console" && by(r.body).COLUMN_API_KEY.hint === "••••1234" && !r.text.includes(SECRET_KEY), "listing shows source and last 4 only", by(r.body).COLUMN_API_KEY);
+ok(by(r.body).COLUMN_BANK_ACCOUNT_ID.hint === "bacc_console", "non-secret IDs show in full");
+ok(by(r.body).COLUMN_WEBHOOK_SECRET.source === "worker" && by(r.body).COLUMN_WEBHOOK_SECRET.console_value_shadowed === true, "Worker secret still wins over the console value");
+
+r = await req("GET", "/health");
+ok(r.body.rails.ach_us.mode === "LIVE_COLUMN_ACH" && r.body.rails.ach_us.env === "sandbox" && r.text && !r.text.includes(SECRET_KEY), "pasting the key flips ACH to LIVE (sandbox) immediately");
+
+// The key pasted into the console is the one used on the wire.
+const acct = (await apiKey("POST", "/v1/accounts", { holder_name: "Console Test", currency: "USD", initial_deposit_cents: 50000 })).body;
+await apiKey("POST", "/v1/accounts/verify", { account_number: acct.account_number, verification_token: acct.verification_token });
+r = await apiKey("POST", "/v1/transfers", { idempotency_key: `p-${Date.now()}`, from_account_number: acct.account_number, rail: "ACH_US", recipient: "021000021-123456789", recipient_name: "Pat Payee", amount_cents: 1500 });
+ok(r.status === 201 && r.body.status === "TRANSMITTED" && r.body.mode === "LIVE_COLUMN_ACH", "ACH sent using the console-stored key", r.body);
+ok(seen.length === 1 && seen[0].auth === "Basic " + Buffer.from(":" + SECRET_KEY).toString("base64"), "Column received Basic auth built from the stored key");
+
+// Webhook: the Worker-level secret is the one that verifies.
+const sign = (s, raw) => crypto.createHmac("sha256", s).update(raw).digest("hex");
+const evBody = JSON.stringify({ id: "evnt_1", type: "ach.outgoing_transfer.completed", data: { id: "acht_console_1" } });
+let w = await fetch(BASE + "/webhooks/column", { method: "POST", headers: { "Column-Signature": sign(ENV_WH, evBody) }, body: evBody });
+ok(w.status === 200, "webhook verifies with the Worker-level secret");
+w = await fetch(BASE + "/webhooks/column", { method: "POST", headers: { "Column-Signature": sign("console_wh_secret", evBody) }, body: evBody });
+ok(w.status === 401, "webhook signed with the shadowed console secret is rejected");
+
+// Clearing
+r = await con("POST", "/v1/admin/providers/clear", { names: ["COLUMN_API_KEY"] });
+ok(r.status === 200, "clear a credential");
+r = await req("GET", "/health");
+ok(r.body.rails.ach_us.simulated === true, "clearing the key drops ACH back to simulated");
+r = await con("POST", "/v1/admin/providers/clear", { names: ["NOPE"] });
+ok(r.status === 422, "clear rejects unknown names");
+await con("POST", "/v1/admin/providers/clear", { names: ["COLUMN_BANK_ACCOUNT_ID", "COLUMN_WEBHOOK_SECRET"] });
+
+console.log(`\n${pass} passed, ${fail} failed`);
+mock.close();
+process.exit(fail ? 1 : 0);

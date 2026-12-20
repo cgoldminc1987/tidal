@@ -1322,6 +1322,170 @@ async function exportLedgerCsv(env: Env, url: URL): Promise<Response> {
   });
 }
 
+// ───────────────────────────── console-managed provider credentials ─────────────────────────────
+//
+// Operators can paste provider credentials into the console (Providers tab) instead of using
+// `wrangler secret put`. They are stored AES-GCM encrypted in D1 (key derived from the vault key),
+// never returned by the API, and used only when the same name is NOT set as a Worker secret/variable.
+
+type ProviderField = { provider: "column" | "lithic" | "vopay"; label: string; secret: boolean; check: (v: string) => string | null };
+
+const NO_SPACE = (min: number) => (v: string) => (/^\S+$/.test(v) && v.length >= min && v.length <= 512 ? null : `must be ${min}–512 characters with no spaces`);
+const WHSEC = (v: string) => {
+  if (!/^whsec_[A-Za-z0-9+/]+={0,2}$/.test(v) || v.length < 20) return "must look like whsec_… (base64)";
+  try {
+    atob(v.slice(6));
+    return null;
+  } catch {
+    return "is not valid base64 after whsec_";
+  }
+};
+
+const PROVIDER_FIELDS: Record<string, ProviderField> = {
+  COLUMN_API_KEY: { provider: "column", label: "API key (test_… sandbox or live_… production)", secret: true, check: (v) => (/^(test|live)_\S{8,}$/.test(v) ? null : "must start with test_ or live_") },
+  COLUMN_BANK_ACCOUNT_ID: { provider: "column", label: "Bank account to send from (bacc_…)", secret: false, check: NO_SPACE(3) },
+  COLUMN_WEBHOOK_SECRET: { provider: "column", label: "Webhook signing secret", secret: true, check: NO_SPACE(8) },
+  LITHIC_API_KEY: { provider: "lithic", label: "API key", secret: true, check: NO_SPACE(8) },
+  LITHIC_ASA_SECRET: { provider: "lithic", label: "ASA HMAC secret (whsec_…)", secret: true, check: WHSEC },
+  LITHIC_WEBHOOK_SECRET: { provider: "lithic", label: "Event subscription secret (whsec_…)", secret: true, check: WHSEC },
+  VOPAY_ACCOUNT_ID: { provider: "vopay", label: "Account ID", secret: false, check: NO_SPACE(1) },
+  VOPAY_API_KEY: { provider: "vopay", label: "API key", secret: true, check: NO_SPACE(3) },
+  VOPAY_SHARED_SECRET: { provider: "vopay", label: "Shared secret", secret: true, check: NO_SPACE(3) },
+  VOPAY_API_BASE: {
+    provider: "vopay",
+    label: "API host VoPay issued (https://….vopay.com)",
+    secret: false,
+    check: (v) => {
+      try {
+        const u = new URL(v);
+        return u.protocol === "https:" && /(^|\.)vopay\.com$/i.test(u.hostname) ? null : "must be an https://….vopay.com host (use a Worker variable for anything else)";
+      } catch {
+        return "must be a URL";
+      }
+    },
+  },
+};
+
+async function providerCryptoKey(env: Env): Promise<CryptoKey> {
+  const { vault } = await systemSecrets(env);
+  return crypto.subtle.importKey("raw", await crypto.subtle.digest("SHA-256", enc.encode(`tidal-provider-config.v1:${vault}`)), "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+
+async function sealProviderValue(env: Env, name: string, value: string): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: enc.encode(name) }, await providerCryptoKey(env), enc.encode(value)));
+  return `v1.${b64url(iv)}.${b64url(ct)}`;
+}
+
+async function openProviderValue(env: Env, name: string, sealed: string): Promise<string | null> {
+  const [v, iv, ct] = sealed.split(".");
+  if (v !== "v1" || !iv || !ct) return null;
+  try {
+    const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64urlDecode(iv), additionalData: enc.encode(name) }, await providerCryptoKey(env), b64urlDecode(ct));
+    return new TextDecoder().decode(pt);
+  } catch {
+    return null; // vault key changed or row tampered: treat as not set
+  }
+}
+
+let providerCache: { at: number; vals: Record<string, string> } | null = null;
+
+async function storedProviderValues(env: Env): Promise<Record<string, string>> {
+  if (providerCache && Date.now() - providerCache.at < 10_000) return providerCache.vals;
+  const vals: Record<string, string> = {};
+  try {
+    const { results } = await env.DB.prepare("SELECT key, value FROM system_config WHERE key LIKE 'provider:%'").all<{ key: string; value: string }>();
+    for (const r of results) {
+      const name = r.key.slice("provider:".length);
+      if (!PROVIDER_FIELDS[name]) continue;
+      const v = await openProviderValue(env, name, r.value);
+      if (v) vals[name] = v;
+    }
+  } catch (e) {
+    console.error("provider config unreadable", e instanceof Error ? e.message : String(e));
+  }
+  providerCache = { at: Date.now(), vals };
+  return vals;
+}
+
+/** Worker secrets/variables win; console-stored credentials fill only the names that are not set there. */
+async function effectiveEnv(env: Env): Promise<Env> {
+  const stored = await storedProviderValues(env);
+  const extra: Record<string, string> = {};
+  for (const [k, v] of Object.entries(stored)) if (!String((env as any)[k] ?? "").trim()) extra[k] = v;
+  return Object.keys(extra).length ? ({ ...env, ...extra } as Env) : env;
+}
+
+function maskTail(v: string): string {
+  return v.length > 8 ? `••••${v.slice(-4)}` : "••••";
+}
+
+/** Console-only. Lists each credential's source — never its value. */
+async function listProviders(raw: Env): Promise<Response> {
+  const stored = await storedProviderValues(raw);
+  return json({
+    fields: Object.entries(PROVIDER_FIELDS).map(([name, f]) => {
+      const fromWorker = String((raw as any)[name] ?? "").trim() !== "";
+      const v = stored[name];
+      return {
+        name,
+        provider: f.provider,
+        label: f.label,
+        secret: f.secret,
+        source: fromWorker ? "worker" : v ? "console" : null,
+        hint: !fromWorker && v ? (f.secret ? maskTail(v) : v) : null,
+        console_value_shadowed: fromWorker && Boolean(v),
+      };
+    }),
+  });
+}
+
+/** Console-only. Body: { values: { NAME: "value", … } }. Blank values are skipped; all-or-nothing validation. */
+async function saveProviders(req: Request, raw: Env): Promise<Response> {
+  const b = (await readJson(req)) as any;
+  const values = b?.values;
+  if (!values || typeof values !== "object" || Array.isArray(values)) throw new HttpError(422, "Body must be { values: { NAME: value } }");
+  const clean: Record<string, string> = {};
+  const problems: Record<string, string> = {};
+  for (const [name, v] of Object.entries(values)) {
+    const f = PROVIDER_FIELDS[name];
+    if (!f) {
+      problems[name] = "not a configurable credential";
+      continue;
+    }
+    if (typeof v !== "string") {
+      problems[name] = "must be a string";
+      continue;
+    }
+    const t = v.trim();
+    if (t === "") continue;
+    const why = f.check(t);
+    if (why) problems[name] = why;
+    else clean[name] = t;
+  }
+  if (Object.keys(problems).length) throw new HttpError(422, { message: "Some values were rejected; nothing was saved", problems });
+  const now = nowIso();
+  const stmts: D1PreparedStatement[] = [];
+  for (const [name, v] of Object.entries(clean)) {
+    stmts.push(
+      raw.DB.prepare("INSERT INTO system_config (key, value, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = ?2, updated_at = ?3").bind(`provider:${name}`, await sealProviderValue(raw, name, v), now),
+    );
+  }
+  if (stmts.length) await raw.DB.batch(stmts);
+  providerCache = null;
+  const shadowed = Object.keys(clean).filter((n) => String((raw as any)[n] ?? "").trim() !== "");
+  return json({ saved: Object.keys(clean), shadowed_by_worker_secret: shadowed, notice: shadowed.length ? "Names set as Worker secrets/variables keep using those; the console value is stored but ignored." : undefined });
+}
+
+async function clearProviders(req: Request, raw: Env): Promise<Response> {
+  const b = (await readJson(req)) as any;
+  const names: unknown = b?.names ?? (b?.name ? [b.name] : null);
+  if (!Array.isArray(names) || !names.length || names.some((n) => typeof n !== "string" || !PROVIDER_FIELDS[n])) throw new HttpError(422, "Body must be { names: [credential names] }");
+  await raw.DB.batch((names as string[]).map((n) => raw.DB.prepare("DELETE FROM system_config WHERE key = ?1").bind(`provider:${n}`)));
+  providerCache = null;
+  return json({ cleared: names });
+}
+
 // ───────────────────────────── provider webhooks ─────────────────────────────
 //
 // These endpoints sit outside /v1 (no X-API-Key): each one is authenticated by the provider's own
@@ -1579,7 +1743,7 @@ async function health(env: Env): Promise<Response> {
 
 // ───────────────────────────── router ─────────────────────────────
 
-async function route(req: Request, env: Env): Promise<Response> {
+async function route(req: Request, env: Env, rawEnv: Env = env): Promise<Response> {
   const url = new URL(req.url);
   const p = url.pathname.replace(/\/+$/, "") || "/";
   const m = req.method;
@@ -1610,6 +1774,12 @@ async function route(req: Request, env: Env): Promise<Response> {
       if (via !== "session") throw new HttpError(403, "API key rotation is only available from the unlocked console");
       return rotateApiKey(env);
     }
+    if (p === "/v1/admin/providers" || p === "/v1/admin/providers/clear") {
+      if (via !== "session") throw new HttpError(403, "Provider credentials can only be managed from the unlocked console");
+      if (m === "GET" && p === "/v1/admin/providers") return listProviders(rawEnv);
+      if (m === "POST" && p === "/v1/admin/providers") return saveProviders(req, rawEnv);
+      if (m === "POST" && p === "/v1/admin/providers/clear") return clearProviders(req, rawEnv);
+    }
     if (m === "POST" && p === "/v1/accounts") return createAccount(req, env);
     if (m === "GET" && p === "/v1/accounts") return listAccounts(env);
     if (m === "POST" && p === "/v1/accounts/verify") return verifyAccount(req, env);
@@ -1632,7 +1802,7 @@ export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     let res: Response;
     try {
-      res = await route(req, env);
+      res = await route(req, await effectiveEnv(env), env);
     } catch (e) {
       if (e instanceof HttpError) res = json({ detail: e.detail }, e.status);
       else {
