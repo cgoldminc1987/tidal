@@ -57,6 +57,7 @@ const litServer = http.createServer((req, res) => {
     const body = raw ? JSON.parse(raw) : {};
     litCalls.push({ method: req.method, url: req.url, headers: req.headers, body });
     if (req.headers.authorization !== LIT.key) return reply(401, { message: "Invalid API key" });
+    if (req.method === "GET" && req.url === "/v1/cards?page_size=1") return reply(200, { data: [], has_more: false });
     if (req.method === "POST" && req.url === "/v1/cards") {
       litCards++;
       return reply(200, { token: `lit_card_${litCards}`, last_four: String(1000 + litCards), exp_month: "08", exp_year: "2029", state: body.state, type: body.type, spend_limit: body.spend_limit });
@@ -285,6 +286,17 @@ x = await events({ event_type: "card_transaction.updated", token: "t_ok_1", stat
 ok(x.status === 401, "event webhook with bad signature rejected");
 x = await asa(A1);
 ok(x.body.result === "APPROVED" && (await bal(L)) === b0 + 1234, "re-delivered ASA for a released auth stays idempotent");
+
+// connection test (read-only) against the same mock
+console.log("— Connection test —");
+{
+  const tr = await fetch(BASE + "/v1/admin/providers/test", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + unlocked.token }, body: JSON.stringify({}) });
+  const tb = await tr.json();
+  const by = Object.fromEntries(tb.results.map((r) => [r.provider, r]));
+  ok(tr.status === 200 && by.lithic.state === "connected" && by.lithic.live_rail === true && by.lithic.environment === "production", "Lithic test: key accepted, ASA on", by.lithic);
+  ok(by.vopay.state === "not_configured", "VoPay test: not configured says so", by.vopay);
+  ok(!JSON.stringify(tb).includes(LIT.key) && !JSON.stringify(tb).includes(COL.key), "no key appears in the test result");
+}
 
 console.log(`\n${pass} passed, ${fail} failed`);
 colServer.close();

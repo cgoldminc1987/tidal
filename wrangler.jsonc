@@ -19,8 +19,7 @@
   "vars": {
     "SPONSOR_BIN": "499988",
     "INSTITUTION_CODE": "999",
-    "TRANSIT_CODE": "00012",
-    "LITHIC_ENV": "production",
-    "VOPAY_ENV": "production"
+    "TRANSIT_CODE": "00012"
+    // LITHIC_ENV / VOPAY_ENV (production | sandbox) are chosen in the console's Providers tab; unset = production.
   }
 }

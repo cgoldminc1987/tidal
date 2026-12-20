@@ -18,11 +18,11 @@
 #   WORKER_NAME             default: tidal
 #   DB_NAME                 default: tidal-db
 #   UI_LOCK_PIN             console PIN (random 6 digits if unset; used only on first deploy)
-#   LITHIC_API_KEY, LITHIC_ENV=production|sandbox          → live card issuing
+#   LITHIC_API_KEY (sandbox or production is chosen in the console) → live card issuing
 #   LITHIC_ASA_SECRET, LITHIC_WEBHOOK_SECRET                → let the ledger decide Lithic purchases / release voids
 #   COLUMN_API_KEY, COLUMN_BANK_ACCOUNT_ID, COLUMN_WEBHOOK_SECRET → live US ACH credits (USD)
 #   VOPAY_ACCOUNT_ID, VOPAY_API_KEY, VOPAY_SHARED_SECRET,
-#   VOPAY_API_BASE (host VoPay gave you; or VOPAY_ENV=sandbox)  → live Interac e-Transfer + bank EFT
+#   VOPAY_API_BASE (host VoPay gave you; or pick sandbox in the console)  → live Interac e-Transfer + bank EFT
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -101,9 +101,9 @@ if [ -n "$NEW_CREDS" ]; then
   { echo "# Tidal credentials — generated $(date -u +%FT%TZ) for worker $WORKER_NAME"; printf '%s' "$NEW_CREDS"; echo "URL=${URL:-}"; } >> "$CRED_FILE"
   echo "New credentials saved to $CRED_FILE (chmod 600). Keep this file safe."
 fi
-# Optional non-secret overrides
+# LITHIC_ENV / VOPAY_ENV (production | sandbox) are chosen in the console's Providers tab.
 for k in LITHIC_ENV VOPAY_ENV; do
-  if [ -n "${!k:-}" ]; then echo "Note: set $k in wrangler.jsonc \"vars\" and re-run to change it."; fi
+  if [ -n "${!k:-}" ]; then echo "Note: $k is set in the console's Providers tab (Environment), not here."; fi
 done
 
 say "7/7 Smoke test"

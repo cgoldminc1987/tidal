@@ -15,13 +15,19 @@ const ENV_WH = "env_wh_secret";
 
 // Mock Column that only accepts the key pasted into the console.
 const seen = [];
+const probes = [];
 const mock = http.createServer((req, res) => {
   let raw = "";
   req.on("data", (c) => (raw += c));
   req.on("end", () => {
-    seen.push({ auth: req.headers.authorization, body: raw ? JSON.parse(raw) : null });
+    if (req.method !== "GET") seen.push({ auth: req.headers.authorization, body: raw ? JSON.parse(raw) : null });
     const reply = (st, b) => { res.writeHead(st, { "Content-Type": "application/json" }); res.end(JSON.stringify(b)); };
     if (req.headers.authorization !== "Basic " + Buffer.from(":" + SECRET_KEY).toString("base64")) return reply(401, { code: "unauthorized", message: "bad key" });
+    if (req.method === "GET" && req.url.startsWith("/bank-accounts")) {
+      probes.push(req.url);
+      if (req.url === "/bank-accounts/bacc_console" || req.url.startsWith("/bank-accounts?")) return reply(200, { id: "bacc_console", balances: { available_amount: 123456789 } });
+      return reply(404, { code: "not_found", message: "no such bank account" });
+    }
     reply(200, { id: "acht_console_1", status: "INITIATED", idempotency_key: req.headers["idempotency-key"] });
   });
 });
@@ -116,6 +122,39 @@ let w = await fetch(BASE + "/webhooks/column", { method: "POST", headers: { "Col
 ok(w.status === 200, "webhook verifies with the Worker-level secret");
 w = await fetch(BASE + "/webhooks/column", { method: "POST", headers: { "Column-Signature": sign("console_wh_secret", evBody) }, body: evBody });
 ok(w.status === 401, "webhook signed with the shadowed console secret is rejected");
+
+// ── Test connection (read-only)
+r = await apiKey("POST", "/v1/admin/providers/test", {});
+ok(r.status === 403, "API-key callers cannot run connection tests");
+r = await req("POST", "/v1/admin/providers/test", { body: {} });
+ok(r.status === 401, "unauthenticated callers cannot run connection tests");
+r = await con("POST", "/v1/admin/providers/test", { provider: "nope" });
+ok(r.status === 422, "unknown provider rejected");
+r = await con("POST", "/v1/admin/providers/test", { provider: "column" });
+let col = r.body?.results?.[0];
+ok(r.status === 200 && col.state === "connected" && col.environment === "sandbox" && col.live_rail === true && /bacc_console/.test(col.detail), "Column test: key accepted, bank account found, sandbox, rail on", r.body);
+ok(!r.text.includes(SECRET_KEY) && !r.text.includes("123456789"), "test result never carries the key or balances");
+ok(probes.at(-1) === "/bank-accounts/bacc_console" && seen.length === 1, "Column test is a single read-only GET (no transfer sent)", { probes, sent: seen.length });
+r = await con("POST", "/v1/admin/providers", { values: { COLUMN_BANK_ACCOUNT_ID: "bacc_missing" } });
+r = await con("POST", "/v1/admin/providers/test", { provider: "column" });
+ok(r.body.results[0].state === "error" && /bacc_missing/.test(r.body.results[0].detail), "Column test: key fine but bank account missing is a clear PROBLEM", r.body);
+await con("POST", "/v1/admin/providers", { values: { COLUMN_BANK_ACCOUNT_ID: "bacc_console", COLUMN_API_KEY: "test_wrongkey99999" } });
+r = await con("POST", "/v1/admin/providers/test", { provider: "column" });
+ok(r.body.results[0].state === "rejected" && /rejected/i.test(r.body.results[0].detail), "Column test: wrong key is REJECTED", r.body);
+await con("POST", "/v1/admin/providers", { values: { COLUMN_API_KEY: SECRET_KEY } });
+r = await con("POST", "/v1/admin/providers/test", {});
+const all = Object.fromEntries(r.body.results.map((x) => [x.provider, x]));
+ok(all.column.state === "connected" && all.lithic.state === "not_configured" && all.vopay.state === "not_configured", "test-all reports each provider (unconfigured ones say so)", r.body);
+ok(/sandbox/i.test(all.lithic.detail), "Lithic hint points at the free sandbox");
+
+// Environment is a console choice
+r = await con("POST", "/v1/admin/providers", { values: { LITHIC_ENV: "staging" } });
+ok(r.status === 422 && r.body.detail.problems.LITHIC_ENV, "environment must be production or sandbox");
+r = await con("POST", "/v1/admin/providers", { values: { LITHIC_ENV: "sandbox", VOPAY_ENV: "sandbox" } });
+ok(r.status === 200 && r.body.saved.includes("LITHIC_ENV") && r.body.saved.includes("VOPAY_ENV") && !r.body.shadowed_by_worker_secret.length, "Lithic/VoPay environment can be set from the console (no Worker var in the way)", r.body);
+r = await con("GET", "/v1/admin/providers");
+ok(by(r.body).LITHIC_ENV.choices?.includes("sandbox") && by(r.body).LITHIC_ENV.hint === "sandbox", "listing offers the environment choices and shows the saved one");
+await con("POST", "/v1/admin/providers/clear", { names: ["LITHIC_ENV", "VOPAY_ENV"] });
 
 // Clearing
 r = await con("POST", "/v1/admin/providers/clear", { names: ["COLUMN_API_KEY"] });

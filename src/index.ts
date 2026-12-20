@@ -1,5 +1,5 @@
 /**
- * Tidal — Aegis Open-Loop Processor Suite v8.3.0 on Cloudflare Workers + D1.
+ * Tidal — Aegis Open-Loop Processor Suite v8.4.0 on Cloudflare Workers + D1.
  *
  * Port of the FastAPI app.py from the Aegis install script. Same models,
  * same field rules, same ledger semantics; SQLite → D1, httpx → fetch.
@@ -41,7 +41,7 @@ export interface Env {
 }
 
 const APP_TITLE = "Aegis Open-Loop Processor Suite";
-const APP_VERSION = "8.3.0";
+const APP_VERSION = "8.4.0";
 const FINTRAC_THRESHOLD_CENTS = 1_000_000; // $10,000 in 24h
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const UNLOCK_MAX_FAILURES = 5;
@@ -651,7 +651,7 @@ function vopayConfigured(env: Env): boolean {
 class ProviderUncertain extends Error {}
 
 /** Signed VoPay API v2 call: form-encoded POST with AccountID, Key, Signature = sha1(apiKey + sharedSecret + UTC date). */
-async function vopayPost(env: Env, endpoint: string, fields: Record<string, string | undefined>): Promise<any> {
+async function vopaySigned(env: Env, endpoint: string, fields: Record<string, string | undefined>, method: "POST" | "GET" = "POST"): Promise<{ status: number; data: any; text: string }> {
   const base = vopayBase(env);
   if (!vopayHasKeys(env) || !base) throw new HttpError(503, "VoPay is not configured (needs VOPAY_ACCOUNT_ID, VOPAY_API_KEY, VOPAY_SHARED_SECRET and VOPAY_API_BASE)");
   const apiKey = env.VOPAY_API_KEY!.trim();
@@ -661,25 +661,34 @@ async function vopayPost(env: Env, endpoint: string, fields: Record<string, stri
 
   let r: Response;
   try {
-    r = await fetch(`${base}/api/v2/${endpoint}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
-      body: form.toString(),
-      signal: AbortSignal.timeout(20_000),
-    });
+    r =
+      method === "GET"
+        ? await fetch(`${base}/api/v2/${endpoint}?${form.toString()}`, { method: "GET", headers: { Accept: "application/json" }, signal: AbortSignal.timeout(20_000) })
+        : await fetch(`${base}/api/v2/${endpoint}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+            body: form.toString(),
+            signal: AbortSignal.timeout(20_000),
+          });
   } catch (e) {
     throw new ProviderUncertain(`VoPay did not answer (${e instanceof Error ? e.name : "network error"})`);
   }
   const text = await r.text();
-  let d: any = null;
+  let data: any = null;
   try {
-    d = JSON.parse(text);
+    data = JSON.parse(text);
   } catch {
     /* non-JSON */
   }
-  if (r.status >= 500) throw new ProviderUncertain(`VoPay returned HTTP ${r.status}`);
-  if (r.status >= 400 || (d && (d.Success === false || d.Success === "false"))) {
-    throw new HttpError(502, { message: `VoPay refused ${endpoint}`, provider_status: r.status, provider_error: d?.ErrorMessage ?? text.slice(0, 300) });
+  return { status: r.status, data, text };
+}
+
+/** Signed VoPay call that moves money: anything but a clean TransactionID reply is either a refusal or "unknown". */
+async function vopayPost(env: Env, endpoint: string, fields: Record<string, string | undefined>): Promise<any> {
+  const { status, data: d, text } = await vopaySigned(env, endpoint, fields);
+  if (status >= 500) throw new ProviderUncertain(`VoPay returned HTTP ${status}`);
+  if (status >= 400 || (d && (d.Success === false || d.Success === "false"))) {
+    throw new HttpError(502, { message: `VoPay refused ${endpoint}`, provider_status: status, provider_error: d?.ErrorMessage ?? text.slice(0, 300) });
   }
   if (!d || d.TransactionID === undefined || d.TransactionID === null) throw new ProviderUncertain("VoPay reply had no TransactionID");
   return d;
@@ -1381,9 +1390,10 @@ async function exportLedgerCsv(env: Env, url: URL): Promise<Response> {
 // `wrangler secret put`. They are stored AES-GCM encrypted in D1 (key derived from the vault key),
 // never returned by the API, and used only when the same name is NOT set as a Worker secret/variable.
 
-type ProviderField = { provider: "column" | "lithic" | "vopay"; label: string; secret: boolean; check: (v: string) => string | null };
+type ProviderField = { provider: "column" | "lithic" | "vopay"; label: string; secret: boolean; check: (v: string) => string | null; choices?: string[] };
 
 const NO_SPACE = (min: number) => (v: string) => (/^\S+$/.test(v) && v.length >= min && v.length <= 512 ? null : `must be ${min}–512 characters with no spaces`);
+const ENV_CHOICE = (v: string) => (v === "production" || v === "sandbox" ? null : "must be production or sandbox");
 const WHSEC = (v: string) => {
   if (!/^whsec_[A-Za-z0-9+/]+={0,2}$/.test(v) || v.length < 20) return "must look like whsec_… (base64)";
   try {
@@ -1399,11 +1409,13 @@ const PROVIDER_FIELDS: Record<string, ProviderField> = {
   COLUMN_BANK_ACCOUNT_ID: { provider: "column", label: "Bank account to send from (bacc_…)", secret: false, check: NO_SPACE(3) },
   COLUMN_WEBHOOK_SECRET: { provider: "column", label: "Webhook signing secret", secret: true, check: NO_SPACE(8) },
   LITHIC_API_KEY: { provider: "lithic", label: "API key", secret: true, check: NO_SPACE(8) },
+  LITHIC_ENV: { provider: "lithic", label: "Environment (blank = production)", secret: false, choices: ["production", "sandbox"], check: ENV_CHOICE },
   LITHIC_ASA_SECRET: { provider: "lithic", label: "ASA HMAC secret (whsec_…)", secret: true, check: WHSEC },
   LITHIC_WEBHOOK_SECRET: { provider: "lithic", label: "Event subscription secret (whsec_…)", secret: true, check: WHSEC },
   VOPAY_ACCOUNT_ID: { provider: "vopay", label: "Account ID", secret: false, check: NO_SPACE(1) },
   VOPAY_API_KEY: { provider: "vopay", label: "API key", secret: true, check: NO_SPACE(3) },
   VOPAY_SHARED_SECRET: { provider: "vopay", label: "Shared secret", secret: true, check: NO_SPACE(3) },
+  VOPAY_ENV: { provider: "vopay", label: "Environment (sandbox = VoPay's test server when no host is set)", secret: false, choices: ["production", "sandbox"], check: ENV_CHOICE },
   VOPAY_API_BASE: {
     provider: "vopay",
     label: "API host VoPay issued (https://….vopay.com)",
@@ -1485,6 +1497,7 @@ async function listProviders(raw: Env): Promise<Response> {
         provider: f.provider,
         label: f.label,
         secret: f.secret,
+        choices: f.choices ?? null,
         source: fromWorker ? "worker" : v ? "console" : null,
         hint: !fromWorker && v ? (f.secret ? maskTail(v) : v) : null,
         console_value_shadowed: fromWorker && Boolean(v),
@@ -1537,6 +1550,110 @@ async function clearProviders(req: Request, raw: Env): Promise<Response> {
   await raw.DB.batch((names as string[]).map((n) => raw.DB.prepare("DELETE FROM system_config WHERE key = ?1").bind(`provider:${n}`)));
   providerCache = null;
   return json({ cleared: names });
+}
+
+// ───────────────────────────── connection tests ─────────────────────────────
+//
+// Read-only: one authenticated GET per provider so "does my key work?" has a real answer before any money
+// moves. Console-only. Results carry a state and a plain-English detail, never a credential.
+
+type ConnState = "connected" | "rejected" | "error" | "offline" | "not_configured";
+type ConnResult = { provider: "column" | "lithic" | "vopay"; state: ConnState; environment: "sandbox" | "production" | null; detail: string; live_rail: boolean };
+
+async function readOnlyCall(url: string, init: RequestInit): Promise<{ status: number; data: any } | null> {
+  try {
+    const r = await fetch(url, { ...init, signal: AbortSignal.timeout(8_000) });
+    const text = await r.text();
+    let data: any = {};
+    try {
+      data = JSON.parse(text);
+    } catch {
+      /* non-JSON */
+    }
+    return { status: r.status, data };
+  } catch {
+    return null;
+  }
+}
+
+const offline = (provider: ConnResult["provider"], environment: ConnResult["environment"], live_rail: boolean): ConnResult => ({ provider, state: "offline", environment, live_rail, detail: "No answer within 8 seconds. Check the provider's status page, then test again." });
+
+async function testColumn(env: Env): Promise<ConnResult> {
+  const live_rail = columnConfigured(env);
+  if (!columnHasKey(env)) return { provider: "column", state: "not_configured", environment: null, live_rail, detail: "Paste the Column API key (test_… for the sandbox) to switch ACH on." };
+  const environment = columnEnvName(env);
+  const bank = env.COLUMN_BANK_ACCOUNT_ID?.trim();
+  const url = bank ? `${columnBase(env)}/bank-accounts/${encodeURIComponent(bank)}` : `${columnBase(env)}/bank-accounts?limit=1`;
+  const r = await readOnlyCall(url, { headers: { Authorization: `Basic ${btoa(`:${env.COLUMN_API_KEY!.trim()}`)}`, Accept: "application/json" } });
+  if (!r) return offline("column", environment, live_rail);
+  if (r.status === 401 || r.status === 403)
+    return { provider: "column", state: "rejected", environment, live_rail, detail: `Column rejected this key (${r.status}). Check it was copied whole, and that a Custom key includes ACH.` };
+  if (r.status === 404 && bank)
+    return { provider: "column", state: "error", environment, live_rail, detail: `The key works, but Column has no bank account ${bank} for it. Sandbox and live keys see different accounts.` };
+  if (r.status >= 200 && r.status < 300)
+    return {
+      provider: "column",
+      state: "connected",
+      environment,
+      live_rail,
+      detail: bank ? `Key accepted and bank account ${bank} found. ACH is switched on (${environment}).` : "Key accepted. Add the Column bank account ID (bacc_…) to switch ACH on.",
+    };
+  return { provider: "column", state: "error", environment, live_rail, detail: `Column answered HTTP ${r.status}${r.data?.message ? `: ${String(r.data.message).slice(0, 160)}` : ""}.` };
+}
+
+async function testLithic(env: Env): Promise<ConnResult> {
+  const live_rail = Boolean(env.LITHIC_API_KEY?.trim() && env.LITHIC_ASA_SECRET?.trim());
+  if (!env.LITHIC_API_KEY?.trim()) return { provider: "lithic", state: "not_configured", environment: null, live_rail, detail: "Paste the Lithic API key to switch card issuing on. A free sandbox key works: set Environment to sandbox." };
+  const environment: ConnResult["environment"] = lithicBase(env).includes("sandbox") ? "sandbox" : "production";
+  const r = await readOnlyCall(`${lithicBase(env)}/v1/cards?page_size=1`, { headers: { Authorization: env.LITHIC_API_KEY.trim(), Accept: "application/json" } });
+  if (!r) return offline("lithic", environment, live_rail);
+  if (r.status === 401 || r.status === 403)
+    return {
+      provider: "lithic",
+      state: "rejected",
+      environment,
+      live_rail,
+      detail: `Lithic rejected this key (${r.status}) on the ${environment} server.${environment === "production" ? " If it is a sandbox key, set Environment to sandbox." : " If it is a production key, set Environment to production."}`,
+    };
+  if (r.status >= 200 && r.status < 300)
+    return {
+      provider: "lithic",
+      state: "connected",
+      environment,
+      live_rail,
+      detail: `Key accepted on the ${environment} server. Cards: ${env.LITHIC_ASA_SECRET ? "issue, freeze and approve/decline purchases." : "issue and freeze. Add the ASA secret to let this ledger decide purchases."}`,
+    };
+  return { provider: "lithic", state: "error", environment, live_rail, detail: `Lithic answered HTTP ${r.status}${r.data?.message ? `: ${String(r.data.message).slice(0, 160)}` : ""}.` };
+}
+
+async function testVopay(env: Env): Promise<ConnResult> {
+  const live_rail = vopayConfigured(env);
+  const base = vopayBase(env);
+  const environment: ConnResult["environment"] = base ? (base.includes("earthnode-dev") ? "sandbox" : "production") : null;
+  if (!vopayHasKeys(env)) return { provider: "vopay", state: "not_configured", environment: null, live_rail, detail: "Needs the Account ID, API key and shared secret VoPay issues once it approves your account." };
+  if (!base) return { provider: "vopay", state: "not_configured", environment: null, live_rail, detail: "Keys are saved, but there is no host: paste the https://….vopay.com host VoPay gave you, or set Environment to sandbox." };
+  try {
+    let res = await vopaySigned(env, "account/balance", {}, "GET");
+    if (res.status === 404 || res.status === 405) res = await vopaySigned(env, "account/balance", {}, "POST");
+    const ok = res.status >= 200 && res.status < 300 && res.data && res.data.Success !== false && res.data.Success !== "false";
+    if (ok) return { provider: "vopay", state: "connected", environment, live_rail, detail: `Credentials accepted by ${environment} VoPay. Interac e-Transfer and CAD EFT are switched on.` };
+    const why = String(res.data?.ErrorMessage ?? res.text ?? "").slice(0, 200);
+    if (res.status === 401 || res.status === 403 || /signature|invalid|key|account/i.test(why))
+      return { provider: "vopay", state: "rejected", environment, live_rail, detail: `VoPay rejected these credentials${why ? `: ${why}` : ` (${res.status})`}.` };
+    return { provider: "vopay", state: "error", environment, live_rail, detail: `VoPay answered HTTP ${res.status}${why ? `: ${why}` : ""}.` };
+  } catch (e) {
+    if (e instanceof ProviderUncertain) return offline("vopay", environment, live_rail);
+    throw e;
+  }
+}
+
+async function testProviders(req: Request, env: Env): Promise<Response> {
+  const b = ((await req.json().catch(() => ({}))) ?? {}) as any;
+  const all = { column: testColumn, lithic: testLithic, vopay: testVopay } as const;
+  const wanted = b.provider === undefined ? (Object.keys(all) as (keyof typeof all)[]) : [b.provider as keyof typeof all];
+  if (wanted.some((w) => !(w in all))) throw new HttpError(422, "provider must be column, lithic or vopay");
+  const results = await Promise.all(wanted.map((w) => all[w](env)));
+  return json({ checked_at: nowIso(), results });
 }
 
 // ───────────────────────────── provider webhooks ─────────────────────────────
@@ -1833,11 +1950,12 @@ async function route(req: Request, env: Env, rawEnv: Env = env): Promise<Respons
       if (via !== "session") throw new HttpError(403, "API key rotation is only available from the unlocked console");
       return rotateApiKey(env);
     }
-    if (p === "/v1/admin/providers" || p === "/v1/admin/providers/clear") {
+    if (p === "/v1/admin/providers" || p === "/v1/admin/providers/clear" || p === "/v1/admin/providers/test") {
       if (via !== "session") throw new HttpError(403, "Provider credentials can only be managed from the unlocked console");
       if (m === "GET" && p === "/v1/admin/providers") return listProviders(rawEnv);
       if (m === "POST" && p === "/v1/admin/providers") return saveProviders(req, rawEnv);
       if (m === "POST" && p === "/v1/admin/providers/clear") return clearProviders(req, rawEnv);
+      if (m === "POST" && p === "/v1/admin/providers/test") return testProviders(req, env);
     }
     if (m === "POST" && p === "/v1/admin/accounts/fund") {
       if (via !== "session") throw new HttpError(403, "Funding an account is only available from the unlocked console");

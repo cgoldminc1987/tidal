@@ -676,8 +676,8 @@
   // ── providers
   const PROV = {
     column: { title: "Column — US ACH (USD)", help: "Use a <b>test_</b> key first: a <b>live_</b> key makes ACH real immediately. Add a webhook endpoint in Column pointing at the URL below and paste its signing secret.", hooks: [["Webhook URL", "/webhooks/column"]] },
-    lithic: { title: "Lithic — cards", help: "The API key issues and freezes cards. The ASA secret lets this ledger approve or decline each purchase — <b>enrolling Tidal as the ASA endpoint replaces any existing one on that Lithic program</b>, so use a dedicated program or sandbox.", hooks: [["ASA endpoint", "/webhooks/lithic/asa"], ["Events webhook", "/webhooks/lithic/events"]] },
-    vopay: { title: "VoPay — Interac & CAD EFT", help: "VoPay issues all four values after it approves your account. The host must be the https://….vopay.com host it gave you.", hooks: [] },
+    lithic: { title: "Lithic — cards", help: "The API key issues and freezes cards. The ASA secret lets this ledger approve or decline each purchase — <b>enrolling Tidal as the ASA endpoint replaces any existing one on that Lithic program</b>, so use a dedicated program or sandbox. A free <b>sandbox</b> key works end to end: pick sandbox below, save, then Test connection.", hooks: [["ASA endpoint", "/webhooks/lithic/asa"], ["Events webhook", "/webhooks/lithic/events"]] },
+    vopay: { title: "VoPay — Interac & CAD EFT", help: "VoPay issues all four values after it approves your account. The host must be the https://….vopay.com host it gave you. To rehearse first, pick <b>sandbox</b> below and leave the host blank.", hooks: [] },
   };
   const srcChip = (f) => f.source === "worker" ? `<span class="chip c-info" title="Set as a Worker secret/variable">WORKER SECRET</span>` + (f.console_value_shadowed ? ` <span class="chip c-warn" title="A console value is stored but ignored while the Worker secret exists">console value ignored</span>` : "")
     : f.source === "console" ? `<span class="chip c-good">SAVED</span> <span class="mono dim">${esc(f.hint)}</span>` : `<span class="chip c-mute">NOT SET</span>`;
@@ -690,9 +690,12 @@
         ${p.hooks.map(([l, path]) => `<div class="note">${esc(l)}: <span class="mono copy" data-copy="${esc(location.origin + path)}">${esc(location.origin + path)}</span></div>`).join("")}
         <form data-prov="${id}" autocomplete="off">
           ${fields.map((f) => `<label>${esc(f.label)} <span class="dim mono">${esc(f.name)}</span> ${srcChip(f)}${f.source === "console" ? ` <a href="#" class="provClear" data-name="${esc(f.name)}" style="font-size:11px">clear</a>` : ""}</label>
-            <input name="${esc(f.name)}" type="${f.secret ? "password" : "text"}" autocomplete="off" spellcheck="false" placeholder="${f.source ? "paste to replace" : "paste here"}">`).join("")}
+            ${f.choices ? `<select name="${esc(f.name)}"><option value="">${f.source ? "keep current" : "production (default)"}</option>${f.choices.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("")}</select>`
+              : `<input name="${esc(f.name)}" type="${f.secret ? "password" : "text"}" autocomplete="off" spellcheck="false" placeholder="${f.source ? "paste to replace" : "paste here"}">`}`).join("")}
           <button class="btn full" style="margin-top:12px">Save ${esc(p.title.split(" — ")[0])}</button>
-        </form><div class="provOut"></div></div>`;
+        </form>
+        <button type="button" class="btn ghost full provTest" data-prov="${id}" style="margin-top:8px">Test connection</button>
+        <div class="provTestOut" style="margin-top:8px"></div><div class="provOut"></div></div>`;
     }).join("");
   }
   $("#provCards").addEventListener("submit", async (e) => {
@@ -712,6 +715,20 @@
       }
     } catch (err) { if (err.message !== "locked") resultBox(out, false, esc(err.message)); }
     finally { btn.disabled = false; }
+  });
+  const connChip = { connected: "c-good", rejected: "c-bad", error: "c-warn", offline: "c-warn", not_configured: "c-mute" };
+  const connLabel = { connected: "CONNECTED", rejected: "REJECTED", error: "PROBLEM", offline: "NO ANSWER", not_configured: "NOT SET UP" };
+  $("#provCards").addEventListener("click", async (e) => {
+    const t = e.target.closest(".provTest"); if (!t) return;
+    const out = $(".provTestOut", t.parentElement);
+    t.disabled = true; out.innerHTML = `<span class="dim">Checking with the provider…</span>`;
+    try {
+      const r = await api("/v1/admin/providers/test", { method: "POST", body: JSON.stringify({ provider: t.dataset.prov }) });
+      if (!r.ok) { out.innerHTML = `<div class="note">${esc(errText(r.body))}</div>`; return; }
+      const x = r.body.results[0];
+      out.innerHTML = `<div class="note"><span class="chip ${connChip[x.state] || "c-mute"}">${connLabel[x.state] || esc(x.state)}</span>${x.environment ? ` <span class="chip c-info">${esc(x.environment.toUpperCase())}</span>` : ""}${x.live_rail ? ` <span class="chip c-good">RAIL ON</span>` : ""}<div style="margin-top:6px">${esc(x.detail)}</div></div>`;
+    } catch (err) { if (err.message !== "locked") out.innerHTML = `<div class="note">${esc(err.message)}</div>`; }
+    finally { t.disabled = false; }
   });
   $("#provCards").addEventListener("click", async (e) => {
     const a = e.target.closest(".provClear"); if (!a) return;

@@ -1,4 +1,4 @@
-# Tidal — Aegis Open-Loop Processor Suite (v8.3.0)
+# Tidal — Aegis Open-Loop Processor Suite (v8.4.0)
 
 Accounts, virtual cards, JIT card authorization, Interac / EFT / US ACH / internal rails,
 FINTRAC 24‑hour flags and a CSV ledger, running on **Cloudflare Workers + D1**:
@@ -37,7 +37,7 @@ are written as Worker secrets (a value you pass replaces the stored one; unset v
 
 | Rail | Live when | Otherwise |
 |---|---|---|
-| Card issuing | `LITHIC_API_KEY` secret set (`LITHIC_ENV` = `production` \| `sandbox`) | `AEGIS_PROGRAM_CORE`: Luhn-valid numbers that work only on this ledger |
+| Card issuing | `LITHIC_API_KEY` set (Environment `production` \| `sandbox` is a console choice) | `AEGIS_PROGRAM_CORE`: Luhn-valid numbers that work only on this ledger |
 | Card decisioning (ledger approves each purchase) | `LITHIC_ASA_SECRET` set **and** Lithic's ASA endpoint pointed at Tidal (see Lithic below) | Lithic cards are created and frozen from Tidal, but purchases are not decided or debited by this ledger |
 | US ACH credit (USD) | `COLUMN_API_KEY` **and** `COLUMN_BANK_ACCOUNT_ID` set | `AEGIS_ACH_BRIDGE`: simulated, no ACH is sent |
 | Interac e-Transfer (send) | `VOPAY_ACCOUNT_ID`, `VOPAY_API_KEY`, `VOPAY_SHARED_SECRET` **and** `VOPAY_API_BASE` set | `AEGIS_INTERAC_BRIDGE`: simulated, no e-Transfer is sent |
@@ -54,6 +54,13 @@ secret/variable with the same name always wins over a console value. Rotating `V
 stored values unreadable (they count as not set until re-entered). The console only accepts a VoPay
 host under `vopay.com`; use a Worker variable for anything else. Anyone who can unlock the console
 can change these, so use a PIN you have not shared.
+
+**Test connection.** Each provider card has a *Test connection* button: one read-only call (Column: read
+the bank account; Lithic: list one card; VoPay: read the balance) that answers CONNECTED, REJECTED,
+PROBLEM or NO ANSWER, says whether the key is sandbox or production, and whether the rail is on. It never
+sends money and never shows a key or balance. **Environment.** Lithic and VoPay each have an Environment
+choice (`production` is the default; `sandbox` uses Lithic's sandbox server / VoPay's test server), so a
+free sandbox key can be switched on without touching a Worker variable.
 
 Prefer a terminal? `npx wrangler secret put <NAME>` does the same thing.
 
@@ -118,7 +125,7 @@ Cards Tidal did not issue are always **declined**. Setup:
 > **Warning.** ASA is a single decision point for the Lithic program. If anything else (another app,
 > another Worker) already uses ASA on the same Lithic program, enrolling Tidal **replaces** it and Tidal
 > will decline that program's other cards. Use a dedicated Lithic program or the sandbox
-> (`LITHIC_ENV=sandbox`) for Tidal. Tidal never enrolls the endpoint by itself.
+> (Environment = sandbox in the Providers tab) for Tidal. Tidal never enrolls the endpoint by itself.
 
 Not reconciled yet: settlement amounts that differ from the hold, refunds / returns after settlement,
 and incremental-authorization edge cases. `/v1/auth/jit` remains a ledger-side test endpoint and does
@@ -136,8 +143,8 @@ npx wrangler secret put VOPAY_SHARED_SECRET
 npx wrangler secret put VOPAY_API_BASE      # the host VoPay gave you, e.g. https://<your-host>.vopay.com
 ```
 
-For VoPay's test server, skip `VOPAY_API_BASE` and set `VOPAY_ENV` to `sandbox` in
-`wrangler.jsonc`. Tidal never guesses a production host. Without `VOPAY_API_BASE` (or
+For VoPay's test server, skip `VOPAY_API_BASE` and choose Environment = sandbox in the Providers
+tab. Tidal never guesses a production host. Without `VOPAY_API_BASE` (or
 sandbox) the rails stay simulated and `/health` says what is missing.
 
 Live payout behaviour: funds are reserved first (`PENDING`), then VoPay is called.

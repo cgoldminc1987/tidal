@@ -14,6 +14,7 @@ if (!KEY) throw new Error("TIDAL_API_KEY is required");
 const MOCK = { account: "acct_test", key: "key_test", secret: "secret_test", port: 8799 };
 
 const calls = [];
+let balanceGetAllowed = true;
 const server = http.createServer((req, res) => {
   let raw = "";
   req.on("data", (c) => (raw += c));
@@ -23,6 +24,13 @@ const server = http.createServer((req, res) => {
     calls.push({ path, f, method: req.method, ctype: req.headers["content-type"] });
     const reply = (status, body) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
     const sig = crypto.createHash("sha1").update(MOCK.key + MOCK.secret + new Date().toISOString().slice(0, 10)).digest("hex");
+    if (path.split("?")[0] === "account/balance") {
+      // documented as GET + query string; some deployments only take POST: the probe must cope with both
+      if (req.method === "GET" && !balanceGetAllowed) return reply(405, { Success: false, ErrorMessage: "POST only" });
+      const g = req.method === "GET" ? Object.fromEntries(new URL(req.url, "http://x").searchParams) : f;
+      if (g.AccountID !== MOCK.account || g.Key !== MOCK.key || g.Signature !== sig) return reply(200, { Success: false, ErrorMessage: "Invalid signature" });
+      return reply(200, { Success: true, ErrorMessage: "", AccountBalance: "424242.42", AvailableFunds: "424242.42", Currency: "CAD" });
+    }
     if (req.method !== "POST") return reply(405, { Success: false, ErrorMessage: "POST only" });
     if (f.AccountID !== MOCK.account || f.Key !== MOCK.key || f.Signature !== sig) return reply(200, { Success: false, ErrorMessage: "Invalid signature" });
     const need = path === "interac/bulk-payout"
@@ -104,6 +112,22 @@ ok((await bal()) === before - 1414, "unknown outcome: balance stays debited (not
 r = await call("POST", "/v1/transfers", { idempotency_key: k, from_account_number: A.account_number, rail: "INTERAC_ETRANSFER", recipient: "pat@example.com", recipient_name: "Pat Payee", amount_cents: 1414 });
 ok(r.body.deduplicated === true && r.body.transfer.status === "PENDING", "retry with same idempotency key does not resend");
 ok(calls.filter((c) => c.f.Amount === "14.14").length === 1, "VoPay was called exactly once for the uncertain transfer");
+
+// connection test (read-only balance call)
+console.log("— Connection test —");
+{
+  const test = async () => { const tr = await fetch(BASE + "/v1/admin/providers/test", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + unlocked.token }, body: JSON.stringify({ provider: "vopay" }) }); return { status: tr.status, text: await tr.text() }; };
+  const before = calls.length;
+  let tr = await test();
+  let res = JSON.parse(tr.text).results[0];
+  ok(tr.status === 200 && res.state === "connected" && res.live_rail === true, "VoPay test: credentials accepted via the documented GET", res);
+  ok(calls.slice(before).every((c) => c.path.startsWith("account/balance")) && calls[before].method === "GET", "test only reads the balance (GET, no payout endpoints)", calls.slice(before).map((c) => c.method + " " + c.path));
+  ok(!tr.text.includes("424242") && !tr.text.includes("secret_test") && !tr.text.includes("key_test"), "result carries neither balance nor credentials");
+  balanceGetAllowed = false;
+  tr = await test();
+  res = JSON.parse(tr.text).results[0];
+  ok(res.state === "connected" && calls.at(-1).method === "POST", "falls back to POST when the server refuses GET", { res, last: calls.at(-1)?.method });
+}
 
 console.log(`\n${pass} passed, ${fail} failed`);
 server.close();
