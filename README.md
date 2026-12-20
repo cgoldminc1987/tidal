@@ -1,6 +1,6 @@
-# Tidal — Aegis Open-Loop Processor Suite (v8.2.0)
+# Tidal — Aegis Open-Loop Processor Suite (v8.3.0)
 
-Accounts, virtual cards, JIT card authorization, Interac / EFT / internal rails,
+Accounts, virtual cards, JIT card authorization, Interac / EFT / US ACH / internal rails,
 FINTRAC 24‑hour flags and a CSV ledger, running on **Cloudflare Workers + D1**:
 no server, no tunnel, no Python venv.
 
@@ -28,17 +28,78 @@ any missing secrets (saved once to `.tidal-credentials`, chmod 600) and runs a s
 test. Running it again is safe: it never rotates existing secrets.
 
 Optional environment variables for `deploy.sh`: `CLOUDFLARE_ACCOUNT_ID`, `WORKER_NAME`,
-`DB_NAME`, `UI_LOCK_PIN`, `LITHIC_API_KEY`, `VOPAY_ACCOUNT_ID`, `VOPAY_API_KEY`,
-`VOPAY_SHARED_SECRET`, `VOPAY_API_BASE`.
+`DB_NAME`, `UI_LOCK_PIN`, `LITHIC_API_KEY`, `LITHIC_ASA_SECRET`, `LITHIC_WEBHOOK_SECRET`,
+`COLUMN_API_KEY`, `COLUMN_BANK_ACCOUNT_ID`, `COLUMN_WEBHOOK_SECRET`, `VOPAY_ACCOUNT_ID`,
+`VOPAY_API_KEY`, `VOPAY_SHARED_SECRET`, `VOPAY_API_BASE`. Any of them that are set in your shell
+are written as Worker secrets (a value you pass replaces the stored one; unset variables change nothing).
 
 ## Live vs simulated rails
 
 | Rail | Live when | Otherwise |
 |---|---|---|
 | Card issuing | `LITHIC_API_KEY` secret set (`LITHIC_ENV` = `production` \| `sandbox`) | `AEGIS_PROGRAM_CORE`: Luhn-valid numbers that work only on this ledger |
+| Card decisioning (ledger approves each purchase) | `LITHIC_ASA_SECRET` set **and** Lithic's ASA endpoint pointed at Tidal (see Lithic below) | Lithic cards are created and frozen from Tidal, but purchases are not decided or debited by this ledger |
+| US ACH credit (USD) | `COLUMN_API_KEY` **and** `COLUMN_BANK_ACCOUNT_ID` set | `AEGIS_ACH_BRIDGE`: simulated, no ACH is sent |
 | Interac e-Transfer (send) | `VOPAY_ACCOUNT_ID`, `VOPAY_API_KEY`, `VOPAY_SHARED_SECRET` **and** `VOPAY_API_BASE` set | `AEGIS_INTERAC_BRIDGE`: simulated, no e-Transfer is sent |
 | Bank EFT (CAD payout) | Same four VoPay values | `AEGIS_EFT_BRIDGE`: simulated. Recipients on this ledger always settle as book transfers |
 | Internal instant | Always live, as a book transfer on this ledger | — |
+
+### Column (US ACH, USD)
+
+`ACH_US` sends an ACH **credit** from your Column bank account to a US account. Recipient format
+is `<9-digit ABA>-<account number>` (the ABA checksum is validated); the source Tidal account must
+be USD. Add the secrets yourself (never paste keys into a chat or commit them):
+
+```bash
+npx wrangler secret put COLUMN_API_KEY            # test_… = sandbox, live_… = production
+npx wrangler secret put COLUMN_BANK_ACCOUNT_ID    # the Column bank account (bacc_…) money is sent from
+npx wrangler secret put COLUMN_WEBHOOK_SECRET     # signing secret of the webhook endpoint below
+```
+
+In the Column dashboard add a webhook endpoint `https://<your-worker>/webhooks/column` and copy its
+signing secret into `COLUMN_WEBHOOK_SECRET`. Tidal verifies the `Column-Signature` HMAC and then:
+`ach.outgoing_transfer.completed` → ledger `SETTLED`; `.returned` / `.canceled` → the funds are
+credited back to the account and the row becomes `RETURNED` / `CANCELED` (replays cannot credit twice);
+any outgoing-transfer event also confirms a transfer left `PENDING` by an unknown outcome, matched
+by the idempotency key Tidal sent. Without the webhook secret ACH still sends, but returns are not
+picked up automatically.
+
+Behaviour matches the other live rails: funds are reserved (`PENDING`), Column is called with the
+transfer's idempotency key as `Idempotency-Key`, then `TRANSMITTED` (accepted), `FAILED` + reversed
+(Column refused with a 4xx), or `PENDING` + funds held + HTTP 202 (timeout, 408, 5xx). Entry class is
+`PPD` for people and `CCD` for business names unless you pass `entry_class_code`. Column's own
+account approval, limits and US-entity requirements apply; this repo cannot change them.
+
+### Lithic (cards)
+
+With `LITHIC_API_KEY` set, `POST /v1/cards` creates a real Lithic virtual card, and
+`POST /v1/cards/status` freezes / unfreezes it at Lithic (`PAUSED` / `OPEN`). Lithic is called first;
+if it refuses, the ledger card is left unchanged and the API answers 502. Lithic only returns a card's
+PAN and CVV to PCI-compliant programs; otherwise only `last4` and the expiry come back.
+
+**Letting this ledger decide purchases (ASA).** Lithic's Authorization Stream Access sends every card
+authorization to one endpoint and waits for an answer (6 second limit). Tidal answers at
+`https://<your-worker>/webhooks/lithic/asa`: approved purchases debit the account atomically,
+duplicates are idempotent, and it declines for a frozen card, spend limit, insufficient funds or a
+non-matching currency (the Lithic program currency must equal the account's, normally USD).
+Cards Tidal did not issue are always **declined**. Setup:
+
+1. Retrieve your ASA HMAC secret from Lithic (API reference: *Retrieve the ASA HMAC secret key*;
+   until you do, Lithic does not sign ASA requests) and store it: `npx wrangler secret put LITHIC_ASA_SECRET`.
+2. Enroll the endpoint (Lithic API `POST /v1/responder_endpoints` with `type: AUTH_STREAM_ACCESS` and
+   that URL, or the dashboard).
+3. Optional but recommended: create a Lithic event subscription for `card_transaction.updated` pointing
+   at `https://<your-worker>/webhooks/lithic/events`, and store its secret as `LITHIC_WEBHOOK_SECRET`.
+   Then a voided or expired authorization releases the held funds (`REVERSED`).
+
+> **Warning.** ASA is a single decision point for the Lithic program. If anything else (another app,
+> another Worker) already uses ASA on the same Lithic program, enrolling Tidal **replaces** it and Tidal
+> will decline that program's other cards. Use a dedicated Lithic program or the sandbox
+> (`LITHIC_ENV=sandbox`) for Tidal. Tidal never enrolls the endpoint by itself.
+
+Not reconciled yet: settlement amounts that differ from the hold, refunds / returns after settlement,
+and incremental-authorization edge cases. `/v1/auth/jit` remains a ledger-side test endpoint and does
+not talk to Lithic.
 
 ### Getting VoPay
 
@@ -85,7 +146,8 @@ All `/v1` endpoints need the `X-API-Key` header (or the console's PIN session).
 | POST/GET | `/v1/cards` | `account_id`, `cardholder_name`, `pin`, `bin_prefix?`, `spend_limit_cents?` · `?account_id=` |
 | POST | `/v1/cards/status` | `card_id`, `status` ACTIVE\|FROZEN |
 | POST | `/v1/auth/jit` | `idempotency_key`, `pan`, `exp_month`, `exp_year`, `cvc`, `pin?`, `amount_cents`, `merchant_name?` |
-| POST | `/v1/transfers` | `idempotency_key`, `from_account_number`, `rail`, `recipient`, `amount_cents`, `recipient_name?`, `security_question?`, `security_answer?`, `memo?` |
+| POST | `/v1/transfers` | `idempotency_key`, `from_account_number`, `rail` INTERNAL_INSTANT\|INTERAC_ETRANSFER\|BANK_EFT\|ACH_US, `recipient`, `amount_cents`, `recipient_name?`, `security_question?`, `security_answer?`, `account_type?` checking\|savings, `entry_class_code?` PPD\|CCD, `memo?` |
+| POST | `/webhooks/column` · `/webhooks/lithic/asa` · `/webhooks/lithic/events` | Provider-signed (no API key); disabled until the matching secret is set |
 | GET | `/v1/transfers` | `?account_number=&limit=` |
 | GET | `/v1/ledger/export.csv` | `?fintrac=1` for flagged rows only |
 
@@ -110,6 +172,7 @@ npm install
 npx wrangler d1 migrations apply DB --local
 npx wrangler dev                      # http://127.0.0.1:8787
 TIDAL_URL=http://127.0.0.1:8787 TIDAL_API_KEY=... npm run smoke   # 30 end-to-end checks
-# VoPay rails against a local mock (see the header of test/vopay.mjs for the .dev.vars it needs):
+# Provider rails against local mocks (the header of each file lists the .dev.vars it needs):
 TIDAL_URL=http://127.0.0.1:8787 TIDAL_API_KEY=... npm run test:vopay   # 15 checks
+TIDAL_URL=... TIDAL_API_KEY=... COLUMN_WEBHOOK_SECRET=... ASA_SECRET=... EVENTS_SECRET=... npm run test:column-lithic   # 60 checks
 ```

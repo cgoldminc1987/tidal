@@ -238,6 +238,7 @@
               <option value="INTERNAL_INSTANT">INTERNAL_INSTANT — ledger book transfer</option>
               <option value="INTERAC_ETRANSFER">INTERAC_ETRANSFER — email (CAD)</option>
               <option value="BANK_EFT">BANK_EFT — institution-transit-account</option>
+              <option value="ACH_US">ACH_US — ABA routing-account (USD)</option>
             </select>
             <label id="recipLabel">Recipient account number</label><input name="recipient" required class="mono">
             <div class="row">
@@ -247,6 +248,10 @@
             <div id="interacFields" class="row hidden">
               <div><label>Security question</label><input name="security_question" maxlength="40" placeholder="Aegis Code"></div>
               <div><label>Security answer</label><input name="security_answer" maxlength="64" placeholder="Aegis2026"></div>
+            </div>
+            <div id="achFields" class="row hidden">
+              <div><label>Account type</label><select name="account_type"><option value="checking">checking</option><option value="savings">savings</option></select></div>
+              <div><label>Entry class</label><select name="entry_class_code"><option value="">auto (person → PPD, business → CCD)</option><option value="PPD">PPD — consumer</option><option value="CCD">CCD — business</option></select></div>
             </div>
             <label>Memo</label><input name="memo" maxlength="140">
             <button class="btn full">Send</button>
@@ -402,12 +407,12 @@
     if (!r) return;
     $("#ver").textContent = "v" + r.version;
     const rails = r.rails;
-    const label = { card_issuing: "Cards", interac: "Interac", bank_eft: "EFT", internal_instant: "Internal" };
+    const label = { card_issuing: "Cards", interac: "Interac", bank_eft: "EFT", ach_us: "ACH (US)", internal_instant: "Internal" };
     $("#railChips").innerHTML = Object.entries(rails).map(([k, v]) => `<span class="chip ${v.simulated ? "c-sim" : "c-good"}" title="${esc(v.mode)}">${label[k]} · ${v.simulated ? "SIMULATED" : "LIVE"}</span>`).join("");
     $("#railsTable").innerHTML = table(
       [{ h: "Rail", f: (x) => esc(label[x[0]]) }, { h: "Mode", f: (x) => modeChip(x[1].mode) }, { h: "State", f: (x) => x[1].simulated ? `<span class="chip c-sim">SIMULATED</span>` : `<span class="chip c-good">LIVE</span>` }],
       Object.entries(rails),
-    ) + `<div class="note">Set LITHIC_API_KEY (cards) or VOPAY_ACCOUNT_ID / VOPAY_API_KEY / VOPAY_SHARED_SECRET / VOPAY_API_BASE (Interac + bank EFT) as Worker secrets to switch a rail to live. Simulated rails never move real money.</div>`;
+    ) + `<div class="note">Set LITHIC_API_KEY (cards), VOPAY_ACCOUNT_ID / VOPAY_API_KEY / VOPAY_SHARED_SECRET / VOPAY_API_BASE (Interac + bank EFT) or COLUMN_API_KEY / COLUMN_BANK_ACCOUNT_ID (US ACH) as Worker secrets to switch a rail to live. Simulated rails never move real money.</div>`;
     const t = r.totals || {};
     $("#tiles").innerHTML = [
       ["Accounts", t.accounts], ["Verified", t.verified_accounts], ["Cards issued", t.cards], ["Payment methods", t.payment_methods],
@@ -588,17 +593,19 @@
     });
   });
 
-  const railHints = { INTERNAL_INSTANT: "Recipient account number", INTERAC_ETRANSFER: "Recipient email", BANK_EFT: "Recipient institution-transit-account (e.g. 999-00012-1234567)" };
+  const railHints = { INTERNAL_INSTANT: "Recipient account number", INTERAC_ETRANSFER: "Recipient email", BANK_EFT: "Recipient institution-transit-account (e.g. 999-00012-1234567)", ACH_US: "Recipient ABA routing-account (e.g. 021000021-123456789)" };
   $("#railSel").addEventListener("change", (e) => {
     $("#recipLabel").textContent = railHints[e.target.value];
     $("#interacFields").classList.toggle("hidden", e.target.value !== "INTERAC_ETRANSFER");
+    $("#achFields").classList.toggle("hidden", e.target.value !== "ACH_US");
   });
 
   $("#fTx").addEventListener("submit", async (e) => {
     e.preventDefault();
     const d = formData(e.target);
     const payload = prune({ idempotency_key: uuid(), from_account_number: d.from_account_number, rail: d.rail, recipient: d.recipient, recipient_name: d.recipient_name, amount_cents: toCents(d.amount), memo: d.memo,
-      security_question: d.rail === "INTERAC_ETRANSFER" ? d.security_question : "", security_answer: d.rail === "INTERAC_ETRANSFER" ? d.security_answer : "" });
+      security_question: d.rail === "INTERAC_ETRANSFER" ? d.security_question : "", security_answer: d.rail === "INTERAC_ETRANSFER" ? d.security_answer : "",
+      account_type: d.rail === "ACH_US" ? d.account_type : "", entry_class_code: d.rail === "ACH_US" ? d.entry_class_code : "" });
     await submit(e.target, "/v1/transfers", payload, $("#rTx"), (t) => {
       resultBox($("#rTx"), true, `<strong>${money(t.amount_cents, t.currency)}</strong> ${statusChip(t.status)} ${modeChip(t.mode)}${t.fintrac_flag ? ' <span class="chip c-warn">FINTRAC</span>' : ""}
         <div class="kv" style="margin-top:8px"><div>Transfer</div><div class="mono">${esc(t.transfer_id)}</div>${t.ref ? `<div>Reference</div><div class="mono">${esc(t.ref)}</div>` : ""}</div>${t.note ? `<div class="note">${esc(t.note)}</div>` : ""}`);

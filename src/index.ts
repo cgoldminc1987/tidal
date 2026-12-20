@@ -1,5 +1,5 @@
 /**
- * Tidal — Aegis Open-Loop Processor Suite v8.2.0 on Cloudflare Workers + D1.
+ * Tidal — Aegis Open-Loop Processor Suite v8.3.0 on Cloudflare Workers + D1.
  *
  * Port of the FastAPI app.py from the Aegis install script. Same models,
  * same field rules, same ledger semantics; SQLite → D1, httpx → fetch.
@@ -7,6 +7,7 @@
  * Live rails are used when their credentials are configured as secrets:
  *   LITHIC_API_KEY                                  → card minting via Lithic
  *   VOPAY_ACCOUNT_ID + VOPAY_API_KEY + VOPAY_SHARED_SECRET → Interac e-Transfer via VoPay
+ *   COLUMN_API_KEY + COLUMN_BANK_ACCOUNT_ID                → US ACH credits (USD) via Column
  * Without them every external action runs in SIMULATED mode and every
  * response says so (`simulated: true`). No silent live→simulated fallback:
  * if a live provider is configured and rejects a call, the API returns 502
@@ -30,10 +31,17 @@ export interface Env {
   VOPAY_SHARED_SECRET?: string;
   VOPAY_API_BASE?: string;
   VOPAY_ENV?: string;
+  LITHIC_API_BASE?: string;
+  LITHIC_ASA_SECRET?: string;
+  LITHIC_WEBHOOK_SECRET?: string;
+  COLUMN_API_KEY?: string;
+  COLUMN_BANK_ACCOUNT_ID?: string;
+  COLUMN_API_BASE?: string;
+  COLUMN_WEBHOOK_SECRET?: string;
 }
 
 const APP_TITLE = "Aegis Open-Loop Processor Suite";
-const APP_VERSION = "8.2.0";
+const APP_VERSION = "8.3.0";
 const FINTRAC_THRESHOLD_CENTS = 1_000_000; // $10,000 in 24h
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const UNLOCK_MAX_FAILURES = 5;
@@ -326,12 +334,15 @@ const schemas = {
   railTransfer: {
     idempotency_key: { kind: "str", required: true, minLen: 1, maxLen: 128 },
     from_account_number: { kind: "str", required: true, pattern: /^\d{7,12}$/ },
-    rail: { kind: "str", required: true, pattern: /^(INTERAC_ETRANSFER|BANK_EFT|INTERNAL_INSTANT)$/ },
+    rail: { kind: "str", required: true, pattern: /^(INTERAC_ETRANSFER|BANK_EFT|ACH_US|INTERNAL_INSTANT)$/ },
     recipient: { kind: "str", required: true, minLen: 3, maxLen: 254 },
     recipient_name: { kind: "str", default: "Beneficiary", maxLen: 120 },
     // VoPay limits: Question ≤ 40, Answer ≤ 64, no commas or ampersands.
     security_question: { kind: "str", default: "Aegis Code", pattern: /^[^,&]{1,40}$/ },
     security_answer: { kind: "str", default: "Aegis2026", pattern: /^[^,&]{1,64}$/ },
+    // ACH_US only: recipient is "<9-digit ABA>-<account>". Corporate names default to CCD, people to PPD.
+    account_type: { kind: "str", default: "checking", pattern: /^(checking|savings)$/ },
+    entry_class_code: { kind: "str", default: null, nullable: true, pattern: /^(PPD|CCD)$/ },
     amount_cents: { kind: "int", required: true, gt: 0 },
     memo: { kind: "str", default: null, nullable: true, maxLen: 140 },
   } as Schema,
@@ -545,31 +556,49 @@ async function findTransferByIdem(env: Env, key: string) {
 
 // ───────────────────────────── BaaS adapters ─────────────────────────────
 
-/** Python parity: baas_mint_card — Lithic when LITHIC_API_KEY is set. */
-async function baasMintCard(env: Env, holderName: string, limitCents: number) {
+function lithicBase(env: Env): string {
+  const explicit = env.LITHIC_API_BASE?.trim();
+  if (explicit) return explicit.replace(/\/+$/, "");
+  return env.LITHIC_ENV === "sandbox" ? "https://sandbox.lithic.com" : "https://api.lithic.com";
+}
+
+/** Lithic REST call. Auth is the bare API key in `Authorization` (no "Bearer"). */
+async function lithicCall(env: Env, method: string, path: string, body?: unknown): Promise<{ status: number; data: any; text: string }> {
   const key = env.LITHIC_API_KEY?.trim();
-  if (!key) return { mode: "AEGIS_PROGRAM_CORE", simulated: true, token: `baas_card_${randomHex(6)}` } as const;
-  const base = env.LITHIC_ENV === "sandbox" ? "https://sandbox.lithic.com" : "https://api.lithic.com";
-  const r = await fetch(`${base}/v1/cards`, {
-    method: "POST",
-    headers: { Authorization: key, "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify({
-      type: "VIRTUAL",
-      memo: holderName,
-      spend_limit: limitCents,
-      spend_limit_duration: "FOREVER",
-      state: "OPEN",
-    }),
-  });
-  const text = await r.text();
-  let d: any = {};
+  if (!key) throw new HttpError(503, "Lithic is not configured (LITHIC_API_KEY)");
+  let r: Response;
   try {
-    d = JSON.parse(text);
+    r = await fetch(`${lithicBase(env)}${path}`, {
+      method,
+      headers: { Authorization: key, "Content-Type": "application/json", Accept: "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (e) {
+    throw new HttpError(502, { message: `Lithic did not answer (${e instanceof Error ? e.name : "network error"})` });
+  }
+  const text = await r.text();
+  let data: any = {};
+  try {
+    data = JSON.parse(text);
   } catch {
     /* non-JSON error body */
   }
-  if (!r.ok || !d.token) {
-    throw new HttpError(502, { message: "Lithic card creation failed", provider_status: r.status, provider_error: d?.message ?? d?.debugging_request_id ?? text.slice(0, 300) });
+  return { status: r.status, data, text };
+}
+
+/** Python parity: baas_mint_card — Lithic when LITHIC_API_KEY is set. */
+async function baasMintCard(env: Env, holderName: string, limitCents: number) {
+  if (!env.LITHIC_API_KEY?.trim()) return { mode: "AEGIS_PROGRAM_CORE", simulated: true, token: `baas_card_${randomHex(6)}` } as const;
+  const { status, data: d, text } = await lithicCall(env, "POST", "/v1/cards", {
+    type: "VIRTUAL",
+    memo: holderName,
+    spend_limit: limitCents,
+    spend_limit_duration: "FOREVER",
+    state: "OPEN",
+  });
+  if (status < 200 || status >= 300 || !d.token) {
+    throw new HttpError(502, { message: "Lithic card creation failed", provider_status: status, provider_error: d?.message ?? d?.debugging_request_id ?? text.slice(0, 300) });
   }
   return {
     mode: "LIVE_LITHIC_SPONSOR",
@@ -581,6 +610,14 @@ async function baasMintCard(env: Env, holderName: string, limitCents: number) {
     exp_y: d.exp_year ? String(d.exp_year).slice(-2) : undefined,
     last4: d.last_four ? String(d.last_four) : undefined,
   } as const;
+}
+
+/** Freeze / unfreeze a live Lithic card: PAUSED declines (reversible), OPEN re-enables. */
+async function lithicSetCardState(env: Env, cardToken: string, state: "OPEN" | "PAUSED"): Promise<void> {
+  const { status, data, text } = await lithicCall(env, "PATCH", `/v1/cards/${encodeURIComponent(cardToken)}`, { state });
+  if (status < 200 || status >= 300) {
+    throw new HttpError(502, { message: `Lithic refused to set the card ${state}`, provider_status: status, provider_error: data?.message ?? text.slice(0, 300) });
+  }
 }
 
 /**
@@ -683,6 +720,91 @@ async function vopayEftWithdraw(
     Notes: args.memo?.slice(0, 200),
   });
   return { ref: String(d.TransactionID), status: String(d.TransactionStatus ?? "requested") };
+}
+
+/**
+ * Column (US bank). Auth is HTTP Basic with an empty username and the API key as the
+ * password. Keys starting "test_" are sandbox, "live_" production; both use the same host.
+ * ACH here is USD-only and credit-only (we push money out of the Column bank account).
+ */
+function columnBase(env: Env): string {
+  return (env.COLUMN_API_BASE?.trim() || "https://api.column.com").replace(/\/+$/, "");
+}
+
+function columnHasKey(env: Env): boolean {
+  return Boolean(env.COLUMN_API_KEY?.trim());
+}
+
+/** Live only when the API key AND the Column bank account to pay from are both set. */
+function columnConfigured(env: Env): boolean {
+  return columnHasKey(env) && Boolean(env.COLUMN_BANK_ACCOUNT_ID?.trim());
+}
+
+function columnEnvName(env: Env): "sandbox" | "production" {
+  return env.COLUMN_API_KEY?.trim().startsWith("test_") ? "sandbox" : "production";
+}
+
+/** ABA routing-number checksum (3-7-1 weights). */
+function abaValid(rtn: string): boolean {
+  if (!/^\d{9}$/.test(rtn)) return false;
+  const d = rtn.split("").map(Number);
+  return (3 * (d[0] + d[3] + d[6]) + 7 * (d[1] + d[4] + d[7]) + (d[2] + d[5] + d[8])) % 10 === 0;
+}
+
+function parseAchRecipient(r: string): { routing: string; account: string } | null {
+  const m = r.trim().match(/^(\d{9})[-\s](\d{4,17})$/);
+  return m && abaValid(m[1]) ? { routing: m[1], account: m[2] } : null;
+}
+
+/**
+ * Column ACH credit with an inline counterparty (one request, so one idempotency key covers the
+ * whole thing and no orphan counterparties are left behind). Idempotency is the `Idempotency-Key`
+ * header. Timeouts, 408 and 5xx are "unknown outcome"; any other 4xx is a clean refusal.
+ */
+async function columnAchCredit(
+  env: Env,
+  args: { name: string; routing: string; account: string; accountType: string; entryClass: string; amountCents: number; description: string; idempotencyKey: string },
+): Promise<{ ref: string; status: string }> {
+  const auth = btoa(`:${env.COLUMN_API_KEY!.trim()}`);
+  let r: Response;
+  try {
+    r = await fetch(`${columnBase(env)}/transfers/ach`, {
+      method: "POST",
+      headers: { Authorization: `Basic ${auth}`, "Content-Type": "application/json", Accept: "application/json", "Idempotency-Key": args.idempotencyKey },
+      body: JSON.stringify({
+        bank_account_id: env.COLUMN_BANK_ACCOUNT_ID!.trim(),
+        amount: args.amountCents,
+        currency_code: "USD",
+        type: "CREDIT",
+        entry_class_code: args.entryClass,
+        description: args.description.slice(0, 100),
+        counterparty: {
+          name: args.name.slice(0, 127),
+          routing_number: args.routing,
+          routing_number_type: "aba",
+          account_number: args.account,
+          account_type: args.accountType,
+        },
+      }),
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (e) {
+    throw new ProviderUncertain(`Column did not answer (${e instanceof Error ? e.name : "network error"})`);
+  }
+  const text = await r.text();
+  let d: any = null;
+  try {
+    d = JSON.parse(text);
+  } catch {
+    /* non-JSON */
+  }
+  if (r.status === 408 || r.status >= 500) throw new ProviderUncertain(`Column returned HTTP ${r.status}`);
+  if (r.status >= 400) {
+    throw new HttpError(502, { message: "Column refused the ACH transfer", provider_status: r.status, provider_code: d?.code, provider_error: d?.message ?? text.slice(0, 300) });
+  }
+  if (!d || typeof d.id !== "string") throw new ProviderUncertain("Column reply had no transfer id");
+  if (d.status === "CANCELED") throw new HttpError(502, { message: "Column canceled the ACH transfer", provider_status: r.status, provider_error: d.status });
+  return { ref: d.id, status: String(d.status ?? "INITIATED") };
 }
 
 // ───────────────────────────── handlers: accounts ─────────────────────────────
@@ -858,10 +980,14 @@ async function mintCard(req: Request, env: Env): Promise<Response> {
 
 async function setCardStatus(req: Request, env: Env): Promise<Response> {
   const b = validate(await readJson(req), schemas.cardAction);
-  const res = await env.DB.prepare("UPDATE issued_cards SET status = ?1 WHERE card_id = ?2").bind(b.status, b.card_id).run();
-  if (!res.meta.changes) throw new HttpError(404, "Card not found");
+  const existing = await env.DB.prepare("SELECT card_mode, external_card_token FROM issued_cards WHERE card_id = ?1").bind(b.card_id).first<{ card_mode: string; external_card_token: string | null }>();
+  if (!existing) throw new HttpError(404, "Card not found");
+  // A live Lithic card is only really frozen once Lithic says so: sync first, and leave the ledger untouched if Lithic refuses.
+  const live = existing.card_mode === "LIVE_LITHIC_SPONSOR" && Boolean(existing.external_card_token);
+  if (live) await lithicSetCardState(env, existing.external_card_token!, b.status === "FROZEN" ? "PAUSED" : "OPEN");
+  await env.DB.prepare("UPDATE issued_cards SET status = ?1 WHERE card_id = ?2").bind(b.status, b.card_id).run();
   const card = await env.DB.prepare(`SELECT ${CARD_COLS} FROM issued_cards WHERE card_id = ?1`).bind(b.card_id).first();
-  return json(card);
+  return json({ ...card, provider_synced: live ? "LITHIC" : null });
 }
 
 async function listCards(env: Env, url: URL): Promise<Response> {
@@ -1015,17 +1141,17 @@ async function railTransfer(req: Request, env: Env): Promise<Response> {
   const dupResponse = async () => json({ deduplicated: true, transfer: await findTransferByIdem(env, b.idempotency_key) });
 
   /**
-   * Live VoPay rail: reserve the funds first (PENDING), call VoPay, then
-   *  • success            → TRANSMITTED (accepted by VoPay; EFT can still be returned later)
+   * Live provider rail (VoPay or Column): reserve the funds first (PENDING), call the provider, then
+   *  • success            → TRANSMITTED (accepted by the provider; EFT/ACH can still be returned later)
    *  • explicit refusal   → FAILED and the debit is reversed
    *  • outcome unknown    → stays PENDING and funds stay held (never reversed on a guess)
    */
-  const liveVopay = async (o: { toAccount: string; mode: string; recipient: string; send: () => Promise<{ ref: string; status: string }> }) => {
+  const liveRail = async (o: { provider: "VoPay" | "Column"; toAccount: string; mode: string; recipient: string; send: () => Promise<{ ref: string; status: string }> }) => {
     if ((await run({ ...common, toAccount: o.toAccount, externalRef: null, status: "PENDING", mode: o.mode })) === "dup") return dupResponse();
     try {
       const res = await o.send();
       await env.DB.prepare("UPDATE ledger_transfers SET status = 'TRANSMITTED', external_ref = ?1 WHERE transfer_id = ?2").bind(res.ref, transferId).run();
-      return json({ transfer_id: transferId, status: "TRANSMITTED", provider_status: res.status, rail: b.rail, mode: o.mode, simulated: false, ref: res.ref, recipient: o.recipient, amount_cents: b.amount_cents, currency: "CAD", fintrac_flag: fintrac }, 201);
+      return json({ transfer_id: transferId, status: "TRANSMITTED", provider_status: res.status, rail: b.rail, mode: o.mode, simulated: false, ref: res.ref, recipient: o.recipient, amount_cents: b.amount_cents, currency: from.currency, fintrac_flag: fintrac }, 201);
     } catch (e) {
       if (e instanceof ProviderUncertain) {
         return json(
@@ -1036,7 +1162,7 @@ async function railTransfer(req: Request, env: Env): Promise<Response> {
             mode: o.mode,
             simulated: false,
             funds_held: true,
-            detail: `${e.message}. VoPay may or may not have processed this transfer, so the funds stay held and nothing was reversed. Check the VoPay dashboard for client reference ${transferId} before retrying, and do not resend under a new idempotency key.`,
+            detail: `${e.message}. ${o.provider} may or may not have processed this transfer, so the funds stay held and nothing was reversed. Check the ${o.provider} dashboard for reference ${transferId} before retrying, and do not resend under a new idempotency key.`,
           },
           202,
         );
@@ -1070,7 +1196,8 @@ async function railTransfer(req: Request, env: Env): Promise<Response> {
       return json({ transfer_id: transferId, status: "SIMULATED", rail: b.rail, mode: "AEGIS_INTERAC_BRIDGE", simulated: true, ref, recipient: b.recipient, amount_cents: b.amount_cents, currency: "CAD", fintrac_flag: fintrac, note: "SIMULATED: VoPay is not configured, so no Interac e-Transfer was sent. The ledger was debited for testing." }, 201);
     }
 
-    return liveVopay({
+    return liveRail({
+      provider: "VoPay",
       toAccount: `INTERAC:${b.recipient}`,
       mode: "LIVE_VOPAY_INTERAC",
       recipient: b.recipient,
@@ -1082,6 +1209,39 @@ async function railTransfer(req: Request, env: Env): Promise<Response> {
           question: b.security_question,
           answer: b.security_answer,
           reference: transferId,
+          idempotencyKey: b.idempotency_key,
+        }),
+    });
+  }
+
+  // ── ACH_US: recipient is "<ABA>-<account>"; USD credit pushed from the Column bank account
+  if (b.rail === "ACH_US") {
+    if (from.currency !== "USD") throw new HttpError(422, "ACH_US requires a USD account");
+    const ach = parseAchRecipient(b.recipient);
+    if (!ach) throw new HttpError(422, "ACH_US recipient must be <9-digit ABA routing>-<account> with a valid ABA checksum (e.g. 021000021-123456789)");
+    const toAccount = `ACH:${ach.routing}-${ach.account}`;
+
+    if (!columnConfigured(env)) {
+      const ref = `ach_${randomHex(6)}`;
+      if ((await run({ ...common, toAccount, externalRef: ref, status: "SIMULATED", mode: "AEGIS_ACH_BRIDGE" })) === "dup") return dupResponse();
+      return json({ transfer_id: transferId, status: "SIMULATED", rail: b.rail, mode: "AEGIS_ACH_BRIDGE", simulated: true, ref, recipient: toAccount, amount_cents: b.amount_cents, currency: "USD", fintrac_flag: fintrac, note: "SIMULATED: Column is not configured, so no ACH was sent. The ledger was debited for testing." }, 201);
+    }
+
+    const person = b.recipient_name.trim().split(/\s+/).length >= 2 && !COMPANY_WORDS.test(b.recipient_name);
+    return liveRail({
+      provider: "Column",
+      toAccount,
+      mode: "LIVE_COLUMN_ACH",
+      recipient: toAccount,
+      send: () =>
+        columnAchCredit(env, {
+          name: b.recipient_name,
+          routing: ach.routing,
+          account: ach.account,
+          accountType: b.account_type,
+          entryClass: b.entry_class_code ?? (person ? "PPD" : "CCD"),
+          amountCents: b.amount_cents,
+          description: b.memo ? `${transferId} ${b.memo}` : transferId,
           idempotencyKey: b.idempotency_key,
         }),
     });
@@ -1103,7 +1263,8 @@ async function railTransfer(req: Request, env: Env): Promise<Response> {
 
   if (vopayConfigured(env)) {
     if (from.currency !== "CAD") throw new HttpError(422, "VoPay EFT pays out in CAD only");
-    return liveVopay({
+    return liveRail({
+      provider: "VoPay",
       toAccount,
       mode: "LIVE_VOPAY_EFT",
       recipient: toAccount,
@@ -1161,6 +1322,206 @@ async function exportLedgerCsv(env: Env, url: URL): Promise<Response> {
   });
 }
 
+// ───────────────────────────── provider webhooks ─────────────────────────────
+//
+// These endpoints sit outside /v1 (no X-API-Key): each one is authenticated by the provider's own
+// HMAC signature and stays disabled (503) until its secret is configured.
+
+/** Standard Webhooks signature (used by Lithic): HMAC-SHA256 over "<webhook-id>.<webhook-timestamp>.<raw body>", base64, key = base64(secret minus "whsec_"). */
+async function verifyStandardWebhook(secret: string, req: Request, raw: string): Promise<boolean> {
+  const id = req.headers.get("webhook-id");
+  const ts = req.headers.get("webhook-timestamp");
+  const sigHeader = req.headers.get("webhook-signature");
+  if (!id || !ts || !sigHeader) return false;
+  const t = Number(ts);
+  if (!Number.isFinite(t) || Math.abs(Date.now() / 1000 - t) > 300) return false;
+  let keyBytes: Uint8Array;
+  try {
+    keyBytes = Uint8Array.from(atob(secret.trim().replace(/^whsec_/, "")), (c) => c.charCodeAt(0));
+  } catch {
+    return false;
+  }
+  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(`${id}.${ts}.${raw}`)));
+  let bin = "";
+  for (const b of mac) bin += String.fromCharCode(b);
+  const expected = btoa(bin);
+  let ok = false;
+  for (const part of sigHeader.split(" ")) {
+    const [version, sig] = part.split(",");
+    if (version === "v1" && sig && (await safeEqual(sig, expected))) ok = true; // no early exit: constant work per entry
+  }
+  return ok;
+}
+
+async function signedBody(req: Request, secret: string | undefined, what: string): Promise<string> {
+  if (!secret?.trim()) throw new HttpError(503, `${what} is not enabled (its signing secret is not set)`);
+  const raw = await req.text();
+  if (!(await verifyStandardWebhook(secret, req, raw))) throw new HttpError(401, "Invalid webhook signature");
+  return raw;
+}
+
+function parseJsonBody(raw: string): any {
+  try {
+    const d = JSON.parse(raw);
+    if (d && typeof d === "object") return d;
+  } catch {
+    /* fall through */
+  }
+  throw new HttpError(400, "Body must be a JSON object");
+}
+
+/**
+ * Give a held / posted amount back to the source account and move the ledger row to `newStatus`,
+ * in one D1 batch guarded by the row's current status — so a replayed webhook cannot credit twice.
+ */
+async function releaseTransfer(env: Env, t: { transfer_id: string; from_account: string; amount_cents: number }, fromStatuses: string[], newStatus: string): Promise<boolean> {
+  const acct = await env.DB.prepare("SELECT account_id FROM accounts WHERE account_number = ?1").bind(t.from_account).first<{ account_id: string }>();
+  if (!acct) return false;
+  const inA = fromStatuses.map((_, i) => `?${i + 4}`).join(",");
+  const inB = fromStatuses.map((_, i) => `?${i + 3}`).join(",");
+  const res = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE accounts SET balance_cents = balance_cents + ?1
+       WHERE account_id = ?2 AND EXISTS (SELECT 1 FROM ledger_transfers WHERE transfer_id = ?3 AND status IN (${inA}))`,
+    ).bind(t.amount_cents, acct.account_id, t.transfer_id, ...fromStatuses),
+    env.DB.prepare(`UPDATE ledger_transfers SET status = ?1 WHERE transfer_id = ?2 AND status IN (${inB})`).bind(newStatus, t.transfer_id, ...fromStatuses),
+  ]);
+  return (res[1].meta.changes ?? 0) > 0;
+}
+
+/** ASA decline codes Lithic understands (anything but APPROVED / CHALLENGE declines). */
+const ASA_RESULT: Record<string, string> = {
+  CARD_NOT_FOUND: "SUSPECTED_FRAUD",
+  ACCOUNT_NOT_FOUND: "CARD_PAUSED",
+  ACCOUNT_NOT_VERIFIED: "CARD_PAUSED",
+  CARD_FROZEN: "CARD_PAUSED",
+  CARD_INACTIVE: "CARD_PAUSED",
+  CURRENCY_MISMATCH: "UNAUTHORIZED_MERCHANT",
+  SPEND_LIMIT_EXCEEDED: "VELOCITY_EXCEEDED",
+  INSUFFICIENT_FUNDS: "INSUFFICIENT_FUNDS",
+};
+
+/**
+ * Lithic Authorization Stream Access: Lithic POSTs every card authorization here and we answer
+ * { "result": "APPROVED" | <decline code> } within its 6 s limit. The ledger is the authority: an
+ * approval debits the account atomically. Only cards Tidal issued are ever approved.
+ */
+async function lithicAsa(req: Request, env: Env): Promise<Response> {
+  const body = parseJsonBody(await signedBody(req, env.LITHIC_ASA_SECRET, "Lithic ASA decisioning"));
+  const a = body.authorization && typeof body.authorization === "object" ? body.authorization : body;
+  const token = String(a.token ?? "");
+  const cardToken = String(a.card?.token ?? "");
+  if (!token || !cardToken) throw new HttpError(400, "Authorization is missing token or card.token");
+  const answer = (result: string, extra: Record<string, unknown> = {}) => json({ result, token, ...extra });
+
+  const card = await env.DB.prepare("SELECT * FROM issued_cards WHERE external_card_token = ?1 AND card_mode = 'LIVE_LITHIC_SPONSOR'").bind(cardToken).first<Record<string, any>>();
+  if (!card) return answer(ASA_RESULT.CARD_NOT_FOUND); // not ours: never approve (and leave no ledger trace for other programs' cards)
+
+  const kind = String(a.status ?? "AUTHORIZATION");
+  const merchant = String(a.merchant?.descriptor ?? "LITHIC_MERCHANT").slice(0, 120);
+  const cardholder = a.amounts?.cardholder;
+  const amount = Math.round(Number(a.amounts?.hold?.amount ?? cardholder?.amount ?? a.amount ?? 0));
+  const currency = String(cardholder?.currency ?? "USD");
+  const idem = `lithic-asa:${token}:${a.created ?? ""}:${amount}`;
+
+  const prior = await findTransferByIdem(env, idem);
+  if (prior) {
+    if (prior.status === "APPROVED" || prior.status === "REVERSED") return answer("APPROVED");
+    const why = String(prior.memo ?? "").split(" — ").pop() ?? "";
+    return answer(ASA_RESULT[why] ?? "INSUFFICIENT_FUNDS");
+  }
+
+  const acct = await env.DB.prepare("SELECT * FROM accounts WHERE account_id = ?1").bind(card.account_id).first<Account>();
+  const base = { transferId: `tr_${randomHex(8)}`, idempotencyKey: idem, toAccount: `MERCHANT:${merchant}`, amountCents: amount, rail: "CARD_LITHIC", externalRef: token, mode: "LIVE_LITHIC_ASA" };
+  const decline = async (reason: string) => {
+    await recordDecline(env, { ...base, fromAccountNumber: acct?.account_number ?? "UNKNOWN", currency: acct?.currency ?? currency, fintrac: 0, memo: `${merchant} — ${reason}`, cardId: card.card_id });
+    return answer(ASA_RESULT[reason] ?? "INSUFFICIENT_FUNDS");
+  };
+
+  if (!acct) return decline("ACCOUNT_NOT_FOUND");
+  if (acct.status !== "VERIFIED") return decline("ACCOUNT_NOT_VERIFIED");
+  if (card.status !== "ACTIVE") return decline(card.status === "FROZEN" ? "CARD_FROZEN" : "CARD_INACTIVE");
+
+  // Refund authorizations and balance checks move no money here.
+  if (kind === "BALANCE_INQUIRY") return answer("APPROVED", { balance: { amount: acct.balance_cents, available: acct.balance_cents } });
+  if (kind === "CREDIT_AUTHORIZATION" || kind === "FINANCIAL_CREDIT_AUTHORIZATION") return answer("APPROVED");
+
+  if (!Number.isFinite(amount) || amount < 0) throw new HttpError(400, "Authorization amount is invalid");
+  if (amount === 0) return answer("APPROVED"); // card-verification checks move no money
+  if (currency !== acct.currency) return decline("CURRENCY_MISMATCH");
+  const spent = await env.DB.prepare("SELECT COALESCE(SUM(amount_cents), 0) AS tot FROM ledger_transfers WHERE card_id = ?1 AND status = 'APPROVED'").bind(card.card_id).first<{ tot: number }>();
+  if ((spent?.tot ?? 0) + amount > card.spend_limit_cents) return decline("SPEND_LIMIT_EXCEEDED");
+
+  const fintrac = await checkFintrac24h(env, acct.account_number, amount);
+  let ok: boolean;
+  try {
+    ok = await postDebit(env, { ...base, fromAccountId: acct.account_id, fromAccountNumber: acct.account_number, currency: acct.currency, fintrac, memo: merchant, status: "APPROVED", cardId: card.card_id });
+  } catch (e) {
+    if (e instanceof IdempotencyConflict) return answer(["APPROVED", "REVERSED"].includes(String((await findTransferByIdem(env, idem))?.status)) ? "APPROVED" : "INSUFFICIENT_FUNDS");
+    throw e;
+  }
+  return ok ? answer("APPROVED") : decline("INSUFFICIENT_FUNDS");
+}
+
+/**
+ * Lithic event webhook (card_transaction.updated). When a transaction we approved is voided or its
+ * authorization expires, give the held funds back. Settlement-amount differences and refunds are
+ * not reconciled here.
+ */
+async function lithicEvents(req: Request, env: Env): Promise<Response> {
+  const body = parseJsonBody(await signedBody(req, env.LITHIC_WEBHOOK_SECRET, "Lithic event webhooks"));
+  const type = String(body.event_type ?? "");
+  const token = String(body.token ?? "");
+  const status = String(body.status ?? "");
+  if (type !== "card_transaction.updated" || !token || (status !== "VOIDED" && status !== "EXPIRED")) return json({ received: true, ignored: type || "unknown", status });
+  const { results } = await env.DB.prepare("SELECT transfer_id, from_account, amount_cents FROM ledger_transfers WHERE external_ref = ?1 AND mode = 'LIVE_LITHIC_ASA' AND status = 'APPROVED'")
+    .bind(token)
+    .all<{ transfer_id: string; from_account: string; amount_cents: number }>();
+  let released = 0;
+  for (const t of results) if (await releaseTransfer(env, t, ["APPROVED"], "REVERSED")) released++;
+  return json({ received: true, transaction_status: status, released });
+}
+
+/** Column webhook: ACH status changes. Signature is HMAC-SHA256 of the raw body in the `Column-Signature` header. */
+async function columnWebhook(req: Request, env: Env): Promise<Response> {
+  const secret = env.COLUMN_WEBHOOK_SECRET?.trim();
+  if (!secret) throw new HttpError(503, "Column webhooks are not enabled (COLUMN_WEBHOOK_SECRET is not set)");
+  const raw = await req.text();
+  const sig = (req.headers.get("Column-Signature") ?? "").trim();
+  const hexSig = await hmacHex(secret, raw);
+  const b64Sig = btoa(hexSig.match(/../g)!.map((h) => String.fromCharCode(parseInt(h, 16))).join(""));
+  if (!sig || !((await safeEqual(sig.toLowerCase(), hexSig)) || (await safeEqual(sig, b64Sig)))) throw new HttpError(401, "Invalid webhook signature");
+
+  const ev = parseJsonBody(raw);
+  const type = String(ev.type ?? "");
+  const d = ev.data && typeof ev.data === "object" ? ev.data : {};
+  if (!type.startsWith("ach.outgoing_transfer.") || typeof d.id !== "string") return json({ received: true, ignored: type || "unknown" });
+
+  // Match by Column's transfer id, or by our idempotency key (which we sent) for transfers whose first reply never arrived.
+  let t = await env.DB.prepare("SELECT * FROM ledger_transfers WHERE external_ref = ?1 AND mode = 'LIVE_COLUMN_ACH'").bind(d.id).first<Record<string, any>>();
+  if (!t && typeof d.idempotency_key === "string") {
+    t = await env.DB.prepare("SELECT * FROM ledger_transfers WHERE idempotency_key = ?1 AND mode = 'LIVE_COLUMN_ACH'").bind(d.idempotency_key).first<Record<string, any>>();
+  }
+  if (!t) return json({ received: true, ignored: "unknown transfer" });
+
+  let action = "none";
+  if (t.status === "PENDING") {
+    // The earlier call had an unknown outcome; Column now confirms it exists.
+    await env.DB.prepare("UPDATE ledger_transfers SET status = 'TRANSMITTED', external_ref = ?1 WHERE transfer_id = ?2 AND status = 'PENDING'").bind(d.id, t.transfer_id).run();
+    t.status = "TRANSMITTED";
+    action = "confirmed";
+  }
+  const sub = type.slice("ach.outgoing_transfer.".length);
+  if (sub === "completed") {
+    const r = await env.DB.prepare("UPDATE ledger_transfers SET status = 'SETTLED' WHERE transfer_id = ?1 AND status = 'TRANSMITTED'").bind(t.transfer_id).run();
+    if (r.meta.changes) action = "settled";
+  } else if (sub === "returned" || sub === "canceled") {
+    if (await releaseTransfer(env, t as { transfer_id: string; from_account: string; amount_cents: number }, ["TRANSMITTED", "SETTLED"], sub === "returned" ? "RETURNED" : "CANCELED")) action = `${sub}: funds returned to the account`;
+  }
+  return json({ received: true, type, transfer_id: t.transfer_id, action });
+}
+
 // ───────────────────────────── health ─────────────────────────────
 
 async function health(env: Env): Promise<Response> {
@@ -1178,6 +1539,7 @@ async function health(env: Env): Promise<Response> {
     env.DB.prepare("SELECT 1 AS ok").first(),
   ]);
   const vopay = vopayConfigured(env);
+  const column = columnConfigured(env);
   const vopayHint = vopayHasKeys(env) && !vopay ? { hint: "VoPay keys are set but VOPAY_API_BASE is missing. Set the host VoPay gave you (or VOPAY_ENV=sandbox for the test server)." } : {};
   return json({
     status: ledger ? "ok" : "degraded",
@@ -1194,12 +1556,22 @@ async function health(env: Env): Promise<Response> {
       ui_pin_configured: Boolean(env.UI_LOCK_PIN),
     },
     rails: {
-      card_issuing: env.LITHIC_API_KEY ? { mode: "LIVE_LITHIC_SPONSOR", env: env.LITHIC_ENV ?? "production", simulated: false } : { mode: "AEGIS_PROGRAM_CORE", simulated: true },
+      card_issuing: env.LITHIC_API_KEY
+        ? { mode: "LIVE_LITHIC_SPONSOR", env: env.LITHIC_ENV ?? "production", simulated: false, freeze_sync: true, decisioning: env.LITHIC_ASA_SECRET ? "LIVE_LITHIC_ASA" : "NOT_ENABLED" }
+        : { mode: "AEGIS_PROGRAM_CORE", simulated: true },
       interac: vopay ? { mode: "LIVE_VOPAY_INTERAC", simulated: false } : { mode: "AEGIS_INTERAC_BRIDGE", simulated: true, ...vopayHint },
       bank_eft: vopay
         ? { mode: "LIVE_VOPAY_EFT", simulated: false, note: "CAD payouts from your VoPay balance; on-ledger recipients still settle as book transfers." }
         : { mode: "AEGIS_EFT_BRIDGE", simulated: true, note: "External EFT is simulated; on-ledger recipients settle as book transfers.", ...vopayHint },
+      ach_us: column
+        ? { mode: "LIVE_COLUMN_ACH", env: columnEnvName(env), simulated: false, note: "USD ACH credits from your Column bank account." }
+        : { mode: "AEGIS_ACH_BRIDGE", simulated: true, ...(columnHasKey(env) ? { hint: "COLUMN_API_KEY is set but COLUMN_BANK_ACCOUNT_ID is missing." } : {}) },
       internal_instant: { mode: "INTERNAL_LEDGER", simulated: false },
+    },
+    webhooks: {
+      lithic_asa: Boolean(env.LITHIC_ASA_SECRET),
+      lithic_events: Boolean(env.LITHIC_WEBHOOK_SECRET),
+      column: Boolean(env.COLUMN_WEBHOOK_SECRET),
     },
     totals: counts,
   });
@@ -1227,6 +1599,9 @@ async function route(req: Request, env: Env): Promise<Response> {
   }
   if (m === "GET" && p === "/health") return health(env);
   if (m === "POST" && p === "/ui/unlock") return uiUnlock(req, env);
+  if (m === "POST" && p === "/webhooks/lithic/asa") return lithicAsa(req, env);
+  if (m === "POST" && p === "/webhooks/lithic/events") return lithicEvents(req, env);
+  if (m === "POST" && p === "/webhooks/column") return columnWebhook(req, env);
 
   // Everything under /v1 requires X-API-Key (or a PIN-unlocked UI session).
   if (p.startsWith("/v1/")) {
