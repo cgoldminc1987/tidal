@@ -2,7 +2,7 @@
 //   1. Put these in .dev.vars:  GATEWAY_API_KEY, UI_LOCK_PIN, VOPAY_ACCOUNT_ID=acct_test,
 //      VOPAY_API_KEY=key_test, VOPAY_SHARED_SECRET=secret_test, VOPAY_API_BASE=http://127.0.0.1:8799
 //   2. npx wrangler dev   (local D1 migrated)
-//   3. TIDAL_URL=http://127.0.0.1:8787 TIDAL_API_KEY=<GATEWAY_API_KEY> node test/vopay.mjs
+//   3. TIDAL_URL=http://127.0.0.1:8787 TIDAL_API_KEY=<GATEWAY_API_KEY> PIN=<UI_LOCK_PIN> node test/vopay.mjs
 // The mock enforces the documented VoPay contract: form-encoded POST, AccountID/Key present,
 // Signature = sha1(apiKey + sharedSecret + UTC date), required fields per endpoint.
 import http from "node:http";
@@ -42,6 +42,16 @@ const server = http.createServer((req, res) => {
 });
 await new Promise((r) => server.listen(MOCK.port, "127.0.0.1", r));
 
+
+// With a live rail on, opening balances are refused; tests fund accounts through the console like an operator would.
+const PIN = process.env.PIN || "123456";
+const unlocked = await (await fetch(BASE + "/ui/unlock", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pin: PIN }) })).json();
+if (!unlocked.token) throw new Error("Console unlock failed: set PIN to the UI_LOCK_PIN in .dev.vars");
+const fund = async (accountNumber, cents) => {
+  const r = await fetch(BASE + "/v1/admin/accounts/fund", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + unlocked.token }, body: JSON.stringify({ account_number: accountNumber, amount_cents: cents, reason: "test funding" }) });
+  if (r.status !== 201) throw new Error("fund failed " + r.status + " " + (await r.text()));
+};
+
 let pass = 0, fail = 0;
 const ok = (c, l, x) => { if (c) { pass++; console.log(`  ✓ ${l}`); } else { fail++; console.log(`  ✗ ${l}`, x !== undefined ? JSON.stringify(x) : ""); } };
 const call = async (method, path, body) => {
@@ -54,8 +64,9 @@ console.log(`VoPay rail test → ${BASE} (mock VoPay on :${MOCK.port})`);
 let r = await call("GET", "/health");
 ok(r.body.rails.interac.mode === "LIVE_VOPAY_INTERAC" && r.body.rails.bank_eft.mode === "LIVE_VOPAY_EFT", "health: Interac + EFT report LIVE", r.body.rails);
 
-const A = (await call("POST", "/v1/accounts", { holder_name: "Vo Pay", initial_deposit_cents: 100000 })).body;
+const A = (await call("POST", "/v1/accounts", { holder_name: "Vo Pay" })).body;
 await call("POST", "/v1/accounts/verify", { account_number: A.account_number, verification_token: A.verification_token });
+await fund(A.account_number, 100000);
 const bal = async () => (await call("GET", `/v1/accounts/${A.account_id}`)).body.balance_cents;
 
 // Interac success

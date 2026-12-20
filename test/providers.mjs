@@ -53,7 +53,9 @@ const by = (b) => Object.fromEntries(b.fields.map((f) => [f.name, f]));
 ok(r.status === 200 && Object.values(by(r.body)).filter((f) => f.source === "console").length === 0, "nothing stored initially");
 ok(by(r.body).COLUMN_WEBHOOK_SECRET.source === "worker", "Worker-level value is reported as source=worker");
 r = await req("GET", "/health");
-ok(r.body.rails.ach_us.simulated === true, "ACH is simulated before any key is pasted");
+ok(r.body.rails.ach_us.simulated === true && r.body.config.funding_locked === false, "ACH is simulated and funding is open before any key is pasted");
+const early = await apiKey("POST", "/v1/accounts", { holder_name: "Early Opener", currency: "USD", initial_deposit_cents: 70000 });
+ok(early.status === 201 && early.body.balance_cents === 70000, "while simulated, opening balances are allowed", early.body);
 
 r = await con("POST", "/v1/admin/providers", { values: { COLUMN_API_KEY: "abc", COLUMN_BANK_ACCOUNT_ID: "bacc_console" } });
 ok(r.status === 422 && r.body.detail.problems.COLUMN_API_KEY, "bad key format rejected with the reason", r.body);
@@ -78,10 +80,31 @@ ok(by(r.body).COLUMN_WEBHOOK_SECRET.source === "worker" && by(r.body).COLUMN_WEB
 
 r = await req("GET", "/health");
 ok(r.body.rails.ach_us.mode === "LIVE_COLUMN_ACH" && r.body.rails.ach_us.env === "sandbox" && r.text && !r.text.includes(SECRET_KEY), "pasting the key flips ACH to LIVE (sandbox) immediately");
+ok(r.body.config.funding_locked === true && r.body.config.unfunded_opening_cents === 70000, "going live locks funding and reports the unfunded opening balance", r.body.config);
+
+// ── funding lockdown while a live rail is on
+let lk = await apiKey("POST", "/v1/accounts", { holder_name: "Sneaky", currency: "USD", initial_deposit_cents: 100 });
+ok(lk.status === 422 && lk.body.detail.funding_locked === true, "opening balance refused while live", lk.body);
+lk = await apiKey("POST", "/v1/accounts", { holder_name: "Zero Opener", currency: "USD" });
+ok(lk.status === 201 && lk.body.balance_cents === 0, "account without an opening balance is fine (default becomes 0)", lk.body);
+const zero = lk.body;
+await apiKey("POST", "/v1/accounts/verify", { account_number: zero.account_number, verification_token: zero.verification_token });
+lk = await apiKey("POST", "/v1/admin/accounts/fund", { account_number: zero.account_number, amount_cents: 5000, reason: "api attempt" });
+ok(lk.status === 403, "API-key callers cannot fund accounts");
+lk = await con("POST", "/v1/admin/accounts/fund", { account_number: zero.account_number, amount_cents: 5000 });
+ok(lk.status === 422, "funding requires a reason");
+lk = await con("POST", "/v1/admin/accounts/fund", { account_number: "9999999", amount_cents: 5000, reason: "no such account" });
+ok(lk.status === 404, "funding an unknown account is a 404");
+const fkey = `fundkey-${Date.now()}`;
+lk = await con("POST", "/v1/admin/accounts/fund", { account_number: zero.account_number, amount_cents: 5000, reason: "Column ACH 2026-10-28", idempotency_key: fkey });
+ok(lk.status === 201 && lk.body.balance_cents === 5000 && lk.body.mode === "OPERATOR_FUNDING", "console funding credits the account", lk.body);
+lk = await con("POST", "/v1/admin/accounts/fund", { account_number: zero.account_number, amount_cents: 5000, reason: "Column ACH 2026-10-28", idempotency_key: fkey });
+ok(lk.body.deduplicated === true && (await apiKey("GET", `/v1/accounts/${zero.account_id}`)).body.balance_cents === 5000, "repeating the same funding key credits only once");
+const led = (await apiKey("GET", "/v1/transfers?limit=1000")).body.data.find((t) => t.mode === "OPERATOR_FUNDING" && t.to_account === zero.account_number);
+ok(led && led.memo === "Column ACH 2026-10-28" && led.status === "SETTLED" && led.from_account === "OPERATOR_FUNDING", "funding is a logged ledger entry with its reason", led);
 
 // The key pasted into the console is the one used on the wire.
-const acct = (await apiKey("POST", "/v1/accounts", { holder_name: "Console Test", currency: "USD", initial_deposit_cents: 50000 })).body;
-await apiKey("POST", "/v1/accounts/verify", { account_number: acct.account_number, verification_token: acct.verification_token });
+const acct = zero;
 r = await apiKey("POST", "/v1/transfers", { idempotency_key: `p-${Date.now()}`, from_account_number: acct.account_number, rail: "ACH_US", recipient: "021000021-123456789", recipient_name: "Pat Payee", amount_cents: 1500 });
 ok(r.status === 201 && r.body.status === "TRANSMITTED" && r.body.mode === "LIVE_COLUMN_ACH", "ACH sent using the console-stored key", r.body);
 ok(seen.length === 1 && seen[0].auth === "Basic " + Buffer.from(":" + SECRET_KEY).toString("base64"), "Column received Basic auth built from the stored key");

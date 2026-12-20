@@ -6,7 +6,7 @@
 //        LITHIC_ASA_SECRET=whsec_<base64>       LITHIC_WEBHOOK_SECRET=whsec_<base64>   (export the same two as ASA_SECRET / EVENTS_SECRET below)
 //   2. npx wrangler dev   (local D1 migrated)
 //   3. TIDAL_URL=http://127.0.0.1:8787 TIDAL_API_KEY=<GATEWAY_API_KEY> COLUMN_WEBHOOK_SECRET=... \
-//        ASA_SECRET=whsec_... EVENTS_SECRET=whsec_... node test/column-lithic.mjs
+//        ASA_SECRET=whsec_... EVENTS_SECRET=whsec_... PIN=<UI_LOCK_PIN> node test/column-lithic.mjs
 // Nothing here touches a real provider or real money.
 import http from "node:http";
 import crypto from "node:crypto";
@@ -72,6 +72,16 @@ const litServer = http.createServer((req, res) => {
 });
 await new Promise((r) => litServer.listen(LIT.port, "127.0.0.1", r));
 
+
+// With a live rail on, opening balances are refused; tests fund accounts through the console like an operator would.
+const PIN = process.env.PIN || "123456";
+const unlocked = await (await fetch(BASE + "/ui/unlock", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pin: PIN }) })).json();
+if (!unlocked.token) throw new Error("Console unlock failed: set PIN to the UI_LOCK_PIN in .dev.vars");
+const fund = async (accountNumber, cents) => {
+  const r = await fetch(BASE + "/v1/admin/accounts/fund", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + unlocked.token }, body: JSON.stringify({ account_number: accountNumber, amount_cents: cents, reason: "test funding" }) });
+  if (r.status !== 201) throw new Error("fund failed " + r.status + " " + (await r.text()));
+};
+
 let pass = 0, fail = 0;
 const ok = (c, l, x) => { if (c) { pass++; console.log(`  ✓ ${l}`); } else { fail++; console.log(`  ✗ ${l}`, x !== undefined ? JSON.stringify(x) : ""); } };
 const call = async (method, path, body) => {
@@ -80,8 +90,9 @@ const call = async (method, path, body) => {
 };
 const idem = (p) => `${p}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 const newAccount = async (currency, deposit, name = "Test Holder") => {
-  const a = (await call("POST", "/v1/accounts", { holder_name: name, currency, initial_deposit_cents: deposit })).body;
+  const a = (await call("POST", "/v1/accounts", { holder_name: name, currency })).body;
   await call("POST", "/v1/accounts/verify", { account_number: a.account_number, verification_token: a.verification_token });
+  if (deposit > 0) await fund(a.account_number, deposit);
   return a;
 };
 const bal = async (a) => (await call("GET", `/v1/accounts/${a.account_id}`)).body.balance_cents;

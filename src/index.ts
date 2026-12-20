@@ -300,6 +300,12 @@ const schemas = {
     transit_number: { kind: "str", default: env.TRANSIT_CODE || "00012", pattern: /^\d{5}$/ },
     initial_deposit_cents: { kind: "int", default: 100000, ge: 0 },
   }),
+  fundAcct: {
+    account_number: { kind: "str", required: true, pattern: /^\d{7,12}$/ },
+    amount_cents: { kind: "int", required: true, gt: 0 },
+    reason: { kind: "str", required: true, minLen: 3, maxLen: 140 },
+    idempotency_key: { kind: "str", default: null, nullable: true, minLen: 8, maxLen: 100 },
+  } as Schema,
   verifyAcct: {
     account_number: { kind: "str", required: true, pattern: /^\d{7,12}$/ },
     verification_token: { kind: "str", required: true, maxLen: 128 },
@@ -740,6 +746,15 @@ function columnConfigured(env: Env): boolean {
   return columnHasKey(env) && Boolean(env.COLUMN_BANK_ACCOUNT_ID?.trim());
 }
 
+/**
+ * True when ledger balances can cause real money to move: a live bank rail (Column ACH, VoPay), or
+ * Lithic purchases decided by this ledger (API key + ASA secret). While true, balances must be backed by
+ * real funds, so opening balances are refused and balances come only from the console's Fund account action.
+ */
+function liveMoneyActive(env: Env): boolean {
+  return columnConfigured(env) || vopayConfigured(env) || Boolean(env.LITHIC_API_KEY?.trim() && env.LITHIC_ASA_SECRET?.trim());
+}
+
 function columnEnvName(env: Env): "sandbox" | "production" {
   return env.COLUMN_API_KEY?.trim().startsWith("test_") ? "sandbox" : "production";
 }
@@ -810,7 +825,15 @@ async function columnAchCredit(
 // ───────────────────────────── handlers: accounts ─────────────────────────────
 
 async function createAccount(req: Request, env: Env): Promise<Response> {
-  const b = validate(await readJson(req), schemas.createAcct(env));
+  const raw = await readJson(req);
+  const b = validate(raw, schemas.createAcct(env));
+  if (liveMoneyActive(env)) {
+    const asked = (raw as any)?.initial_deposit_cents;
+    if (asked !== undefined && asked !== null && Number(asked) > 0) {
+      throw new HttpError(422, { message: "Opening balances are disabled while a live rail is on: a balance here could spend real money that was never deposited. Open the account without one, then add funds from the console (Accounts → Fund account).", funding_locked: true });
+    }
+    b.initial_deposit_cents = 0;
+  }
   const accountId = `acct_${randomHex(6)}`;
   const verificationToken = `vt_${randomHex(12)}`;
   const createdAt = nowIso();
@@ -849,6 +872,35 @@ async function createAccount(req: Request, env: Env): Promise<Response> {
     );
   }
   throw new HttpError(500, "Could not allocate a unique account number");
+}
+
+/**
+ * Console-only. The only way to raise a balance once live rails are on: an explicit, reasoned, logged
+ * ledger entry (mode OPERATOR_FUNDING) that an operator makes after real money has actually arrived.
+ */
+async function fundAccount(req: Request, env: Env): Promise<Response> {
+  const b = validate(await readJson(req), schemas.fundAcct);
+  const acct = await env.DB.prepare("SELECT * FROM accounts WHERE account_number = ?1").bind(b.account_number).first<Account>();
+  if (!acct) throw new HttpError(404, "Account not found");
+  const key = `fund:${b.idempotency_key ?? randomHex(12)}`;
+  const transferId = `tr_${randomHex(8)}`;
+  try {
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO ledger_transfers (transfer_id, idempotency_key, from_account, to_account, amount_cents, currency, rail, external_ref, fintrac_flag, memo, status, mode, created_at)
+         VALUES (?1, ?2, 'OPERATOR_FUNDING', ?3, ?4, ?5, 'OPERATOR_FUND', NULL, ?6, ?7, 'SETTLED', 'OPERATOR_FUNDING', ?8)`,
+      ).bind(transferId, key, acct.account_number, b.amount_cents, acct.currency, b.amount_cents >= FINTRAC_THRESHOLD_CENTS ? 1 : 0, b.reason, nowIso()),
+      env.DB.prepare("UPDATE accounts SET balance_cents = balance_cents + ?1 WHERE account_id = ?2").bind(b.amount_cents, acct.account_id),
+    ]);
+  } catch (e) {
+    if (String(e).includes("UNIQUE") && String(e).includes("idempotency_key")) {
+      const prior = await findTransferByIdem(env, key);
+      return json({ deduplicated: true, transfer_id: prior?.transfer_id ?? null });
+    }
+    throw e;
+  }
+  const after = await env.DB.prepare("SELECT balance_cents FROM accounts WHERE account_id = ?1").bind(acct.account_id).first<{ balance_cents: number }>();
+  return json({ transfer_id: transferId, account_number: acct.account_number, amount_cents: b.amount_cents, currency: acct.currency, balance_cents: after?.balance_cents ?? null, mode: "OPERATOR_FUNDING", reason: b.reason }, 201);
 }
 
 async function verifyAccount(req: Request, env: Env): Promise<Response> {
@@ -1217,6 +1269,7 @@ async function railTransfer(req: Request, env: Env): Promise<Response> {
   // ── ACH_US: recipient is "<ABA>-<account>"; USD credit pushed from the Column bank account
   if (b.rail === "ACH_US") {
     if (from.currency !== "USD") throw new HttpError(422, "ACH_US requires a USD account");
+    if (!/^[\x20-\x7e]{1,255}$/.test(b.idempotency_key)) throw new HttpError(422, "ACH_US idempotency_key must be printable ASCII (Column rejects anything else)");
     const ach = parseAchRecipient(b.recipient);
     if (!ach) throw new HttpError(422, "ACH_US recipient must be <9-digit ABA routing>-<account> with a valid ABA checksum (e.g. 021000021-123456789)");
     const toAccount = `ACH:${ach.routing}-${ach.account}`;
@@ -1698,7 +1751,9 @@ async function health(env: Env): Promise<Response> {
               (SELECT COUNT(*) FROM ledger_transfers) AS transfers,
               (SELECT COUNT(*) FROM ledger_transfers WHERE fintrac_flag = 1) AS fintrac_flags,
               (SELECT COALESCE(SUM(balance_cents),0) FROM accounts WHERE currency = 'CAD') AS cad_book_cents,
-              (SELECT COALESCE(SUM(balance_cents),0) FROM accounts WHERE currency = 'USD') AS usd_book_cents`,
+              (SELECT COALESCE(SUM(balance_cents),0) FROM accounts WHERE currency = 'USD') AS usd_book_cents,
+              (SELECT COALESCE(SUM(a.balance_cents),0) FROM accounts a
+                 WHERE EXISTS (SELECT 1 FROM ledger_transfers l WHERE l.to_account = a.account_number AND l.mode = 'BOOK_ENTRY_UNFUNDED')) AS unfunded_opening_cents`,
     ).first(),
     env.DB.prepare("SELECT 1 AS ok").first(),
   ]);
@@ -1718,6 +1773,10 @@ async function health(env: Env): Promise<Response> {
       transit_code: env.TRANSIT_CODE,
       api_key_configured: Boolean(env.GATEWAY_API_KEY) || Boolean(await storedApiKeyHash(env)),
       ui_pin_configured: Boolean(env.UI_LOCK_PIN),
+      funding_locked: liveMoneyActive(env),
+      // Balance still held by accounts that were opened with an unfunded book-entry deposit. Once a live rail is on,
+      // that money can be sent for real, so the console warns about it.
+      unfunded_opening_cents: (counts as any)?.unfunded_opening_cents ?? 0,
     },
     rails: {
       card_issuing: env.LITHIC_API_KEY
@@ -1779,6 +1838,10 @@ async function route(req: Request, env: Env, rawEnv: Env = env): Promise<Respons
       if (m === "GET" && p === "/v1/admin/providers") return listProviders(rawEnv);
       if (m === "POST" && p === "/v1/admin/providers") return saveProviders(req, rawEnv);
       if (m === "POST" && p === "/v1/admin/providers/clear") return clearProviders(req, rawEnv);
+    }
+    if (m === "POST" && p === "/v1/admin/accounts/fund") {
+      if (via !== "session") throw new HttpError(403, "Funding an account is only available from the unlocked console");
+      return fundAccount(req, env);
     }
     if (m === "POST" && p === "/v1/accounts") return createAccount(req, env);
     if (m === "GET" && p === "/v1/accounts") return listAccounts(env);

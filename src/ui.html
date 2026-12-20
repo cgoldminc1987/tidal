@@ -170,8 +170,22 @@
               </div>
               <button class="btn full">Open account</button>
             </form>
-            <div class="note">Opening balances are unfunded book entries on this ledger (mode BOOK_ENTRY_UNFUNDED).</div>
+            <div class="note" id="openNote">Opening balances are unfunded book entries on this ledger (mode BOOK_ENTRY_UNFUNDED).</div>
             <div id="rCreate"></div>
+          </div>
+          <div class="panel" style="margin-top:16px">
+            <h2>Fund account <span class="muted">— console only, logged</span></h2>
+            <div class="note" style="margin:0 0 6px">Raises a balance with a ledger entry (mode OPERATOR_FUNDING). Use it after real money has actually arrived. While a live rail is on this is the only way to add funds.</div>
+            <div id="unfundedWarn"></div>
+            <form id="fFund">
+              <label>Account</label><select name="account_number" class="acctSelect" data-value="number" required></select>
+              <div class="row">
+                <div><label>Amount</label><input name="amount" type="number" min="0.01" step="0.01" required></div>
+                <div><label>Reason / source</label><input name="reason" required minlength="3" maxlength="140" placeholder="e.g. Column ACH 2026-10-28"></div>
+              </div>
+              <button class="btn full">Add funds</button>
+            </form>
+            <div id="rFund"></div>
           </div>
           <div class="panel" style="margin-top:16px">
             <h2>Verify account</h2>
@@ -424,6 +438,7 @@
       [{ h: "Rail", f: (x) => esc(label[x[0]]) }, { h: "Mode", f: (x) => modeChip(x[1].mode) }, { h: "State", f: (x) => x[1].simulated ? `<span class="chip c-sim">SIMULATED</span>` : `<span class="chip c-good">LIVE</span>` }],
       Object.entries(rails),
     ) + `<div class="note">Set LITHIC_API_KEY (cards), VOPAY_ACCOUNT_ID / VOPAY_API_KEY / VOPAY_SHARED_SECRET / VOPAY_API_BASE (Interac + bank EFT) or COLUMN_API_KEY / COLUMN_BANK_ACCOUNT_ID (US ACH) as Worker secrets to switch a rail to live. Simulated rails never move real money.</div>`;
+    applyFunding(r.config || {});
     const t = r.totals || {};
     $("#tiles").innerHTML = [
       ["Accounts", t.accounts], ["Verified", t.verified_accounts], ["Cards issued", t.cards], ["Payment methods", t.payment_methods],
@@ -515,7 +530,7 @@
   async function refresh(t) {
     try {
       if (t === "overview") await renderOverview();
-      else if (t === "accounts") await renderAccounts();
+      else if (t === "accounts") { await renderHealth(); await renderAccounts(); }
       else if (t === "cards") await renderCards();
       else if (t === "pms") await renderPms();
       else if (t === "transfers") { await loadAccounts(); await renderHealth(); }
@@ -704,6 +719,31 @@
     if (!confirm(`Remove the saved ${a.dataset.name}? The rail drops back to simulated if it was needed.`)) return;
     const r = await api("/v1/admin/providers/clear", { method: "POST", body: JSON.stringify({ names: [a.dataset.name] }) });
     if (r.ok) { await renderProviders(); await renderHealth(); toast("Cleared"); } else toast("Clear failed");
+  });
+
+
+  // ── funding lock: with a live rail on, opening balances are refused and funds come only from "Fund account"
+  function applyFunding(cfg) {
+    const locked = Boolean(cfg.funding_locked);
+    const dep = $('#fCreate input[name="initial_deposit"]');
+    if (dep) { dep.disabled = locked; if (locked) dep.value = "0.00"; }
+    const note = $("#openNote");
+    if (note) note.textContent = locked
+      ? "A live rail is on, so opening balances are disabled. Open the account, then add funds with Fund account once real money has arrived."
+      : "Opening balances are unfunded book entries on this ledger (mode BOOK_ENTRY_UNFUNDED).";
+    const w = $("#unfundedWarn");
+    if (w) w.innerHTML = locked && cfg.unfunded_opening_cents > 0
+      ? `<div class="result err" style="margin:0 0 8px"><strong>${esc(money(cfg.unfunded_opening_cents, "USD"))}</strong> is held by accounts that were opened with unfunded book-entry balances. With a live rail on, that can be sent as real money.</div>` : "";
+  }
+  $("#fFund").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const d = formData(e.target);
+    if (!confirm(`Add ${d.amount} to account ${d.account_number}? Only do this for money that has actually arrived.`)) return;
+    await submit(e.target, "/v1/admin/accounts/fund", { account_number: d.account_number, amount_cents: toCents(d.amount), reason: d.reason, idempotency_key: uuid() }, $("#rFund"), (t) => {
+      resultBox($("#rFund"), true, `Funded <strong>${money(t.amount_cents, t.currency)}</strong> · new balance <strong>${money(t.balance_cents, t.currency)}</strong>
+        <div class="kv" style="margin-top:8px"><div>Ledger entry</div><div class="mono">${esc(t.transfer_id)}</div></div>`);
+      e.target.reset(); loadAccounts(); renderAccounts();
+    });
   });
 
   $("#ledgerFilter").addEventListener("change", renderLedger);

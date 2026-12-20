@@ -77,6 +77,16 @@ any outgoing-transfer event also confirms a transfer left `PENDING` by an unknow
 by the idempotency key Tidal sent. Without the webhook secret ACH still sends, but returns are not
 picked up automatically.
 
+Checked against Column's API reference: Basic auth with an empty username, `entry_class_code` required,
+inline `counterparty` accepted, and `Idempotency-Key` as a header (printable ASCII, up to 255 characters;
+Tidal rejects other keys before reserving funds). Column's docs say an originator sending on behalf of end
+users needs a Third-Party-Sender agreement with Column, so confirm yours covers sending for the holders of
+Tidal accounts. Tidal does not read incoming ACH: Column's docs do not describe attributing an incoming
+transfer to a user, so crediting an account stays an operator action (Fund account).
+
+`SETTLED` in the ledger comes from Column's `ach.outgoing_transfer.completed` (the 60-day return window is
+over). A return can still arrive until then, and Tidal credits it back exactly once.
+
 Behaviour matches the other live rails: funds are reserved (`PENDING`), Column is called with the
 transfer's idempotency key as `Idempotency-Key`, then `TRANSMITTED` (accepted), `FAILED` + reversed
 (Column refused with a 4xx), or `PENDING` + funds held + HTTP 202 (timeout, 408, 5xx). Entry class is
@@ -143,7 +153,24 @@ returns **502** and posts nothing. It never falls back silently to simulated mod
 For Interac, funds are reserved first (status `PENDING`) and then either marked
 `TRANSMITTED` or reversed (`FAILED`).
 
-Opening balances are unfunded book entries (`BOOK_ENTRY_UNFUNDED`).
+### Funding is locked while a live rail is on
+
+Ledger balances are book entries. To stop a balance that was never deposited from spending real money,
+Tidal treats a rail as "live money" when Column ACH, VoPay, or Lithic purchase decisioning (API key + ASA
+secret) is configured. While that is true:
+
+- `POST /v1/accounts` refuses `initial_deposit_cents > 0` (422, `funding_locked`); omit it and the
+  account opens at zero.
+- The only way to raise a balance is **Accounts → Fund account** in the console
+  (`POST /v1/admin/accounts/fund`, console session only; an API key gets 403). It needs a written reason,
+  is idempotent, and writes a ledger entry with mode `OPERATOR_FUNDING` that shows up in the CSV export.
+  Do it only after real money has actually arrived in your bank account.
+- `/health` reports `config.funding_locked`, and `config.unfunded_opening_cents`: the balance still held by
+  accounts that were opened with an unfunded book-entry deposit **before** a live rail was switched on.
+  That money becomes spendable for real, so the console shows a warning for it. Test with simulated rails
+  and a fresh ledger, or fund only what is real.
+
+With every rail simulated, opening balances work as before (`BOOK_ENTRY_UNFUNDED`).
 
 ## API
 
@@ -161,6 +188,7 @@ All `/v1` endpoints need the `X-API-Key` header (or the console's PIN session).
 | POST | `/v1/auth/jit` | `idempotency_key`, `pan`, `exp_month`, `exp_year`, `cvc`, `pin?`, `amount_cents`, `merchant_name?` |
 | POST | `/v1/transfers` | `idempotency_key`, `from_account_number`, `rail` INTERNAL_INSTANT\|INTERAC_ETRANSFER\|BANK_EFT\|ACH_US, `recipient`, `amount_cents`, `recipient_name?`, `security_question?`, `security_answer?`, `account_type?` checking\|savings, `entry_class_code?` PPD\|CCD, `memo?` |
 | GET/POST | `/v1/admin/providers` · `/v1/admin/providers/clear` | Console session only: list credential sources, save `{values: {NAME: value}}`, clear `{names: []}`. Values are never returned |
+| POST | `/v1/admin/accounts/fund` | Console session only: `account_number`, `amount_cents`, `reason`, `idempotency_key?` |
 | POST | `/webhooks/column` · `/webhooks/lithic/asa` · `/webhooks/lithic/events` | Provider-signed (no API key); disabled until the matching secret is set |
 | GET | `/v1/transfers` | `?account_number=&limit=` |
 | GET | `/v1/ledger/export.csv` | `?fintrac=1` for flagged rows only |
@@ -188,6 +216,6 @@ npx wrangler dev                      # http://127.0.0.1:8787
 TIDAL_URL=http://127.0.0.1:8787 TIDAL_API_KEY=... npm run smoke   # 30 end-to-end checks
 # Provider rails against local mocks (the header of each file lists the .dev.vars it needs):
 TIDAL_URL=http://127.0.0.1:8787 TIDAL_API_KEY=... npm run test:vopay   # 15 checks
-TIDAL_URL=... TIDAL_API_KEY=... COLUMN_WEBHOOK_SECRET=... ASA_SECRET=... EVENTS_SECRET=... npm run test:column-lithic   # 60 checks
-TIDAL_URL=... TIDAL_API_KEY=... PIN=... npm run test:providers   # 25 checks (console-stored credentials)
+TIDAL_URL=... TIDAL_API_KEY=... COLUMN_WEBHOOK_SECRET=... ASA_SECRET=... EVENTS_SECRET=... PIN=... npm run test:column-lithic   # 60 checks (accounts are funded through the console)
+TIDAL_URL=... TIDAL_API_KEY=... PIN=... npm run test:providers   # 35 checks (console-stored credentials + funding lock)
 ```
