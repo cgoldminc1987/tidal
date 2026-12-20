@@ -1,0 +1,669 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Tidal · Aegis Open-Loop Processor Suite</title>
+<style>
+  :root {
+    --bg: #07131f; --bg2: #0b1c2c; --panel: #0f2336; --panel2: #132b42; --line: #1d3a55;
+    --text: #e6f0f8; --muted: #8aa6bf; --dim: #5e7d98;
+    --accent: #2ec4b6; --accent2: #1fa3c9; --warn: #f4b740; --bad: #ef5d6c; --good: #3ddc97;
+    --sim: #b48cff;
+    --radius: 12px; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  body { min-height: 100vh; background: radial-gradient(1200px 600px at 80% -10%, #12395a55, transparent), radial-gradient(900px 500px at -10% 110%, #0c4a5a44, transparent), var(--bg); }
+  button, input, select { font: inherit; color: inherit; }
+  .mono { font-family: var(--mono); }
+  .muted { color: var(--muted); } .dim { color: var(--dim); }
+  .hidden { display: none !important; }
+
+  /* lock */
+  #lock { position: fixed; inset: 0; display: grid; place-items: center; z-index: 10; }
+  .lock-card { width: min(380px, 92vw); background: linear-gradient(180deg, var(--panel2), var(--panel)); border: 1px solid var(--line); border-radius: 18px; padding: 32px 28px; text-align: center; box-shadow: 0 30px 80px #0008; }
+  .wave { width: 56px; height: 56px; margin: 0 auto 14px; border-radius: 16px; display: grid; place-items: center; background: linear-gradient(135deg, var(--accent), var(--accent2)); }
+  .lock-card h1 { margin: 0 0 4px; font-size: 20px; letter-spacing: .3px; }
+  .pin-dots { display: flex; gap: 10px; justify-content: center; margin: 22px 0 8px; }
+  .pin-dots span { width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--line); transition: .15s; }
+  .pin-dots span.on { background: var(--accent); border-color: var(--accent); }
+  .pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 16px; }
+  .pad button { height: 54px; border-radius: 12px; border: 1px solid var(--line); background: var(--bg2); font-size: 20px; cursor: pointer; }
+  .pad button:hover { border-color: var(--accent); }
+  .pad button:active { transform: scale(.97); }
+  #lockMsg { min-height: 20px; margin-top: 12px; font-size: 13px; }
+
+  /* shell */
+  header { display: flex; align-items: center; gap: 14px; padding: 14px 24px; border-bottom: 1px solid var(--line); background: #07131fcc; backdrop-filter: blur(8px); position: sticky; top: 0; z-index: 5; }
+  header .logo { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; background: linear-gradient(135deg, var(--accent), var(--accent2)); }
+  header h1 { font-size: 16px; margin: 0; }
+  header .sub { font-size: 12px; color: var(--muted); }
+  header .spacer { flex: 1; }
+  .rails { display: flex; gap: 6px; flex-wrap: wrap; }
+  nav { display: flex; gap: 4px; padding: 10px 24px 0; border-bottom: 1px solid var(--line); overflow-x: auto; }
+  nav button { background: none; border: 0; padding: 10px 14px; color: var(--muted); cursor: pointer; border-bottom: 2px solid transparent; white-space: nowrap; }
+  nav button.active { color: var(--text); border-color: var(--accent); }
+  main { padding: 22px 24px 60px; max-width: 1280px; margin: 0 auto; }
+
+  .grid { display: grid; gap: 16px; }
+  .g2 { grid-template-columns: minmax(320px, 420px) 1fr; }
+  @media (max-width: 900px) { .g2 { grid-template-columns: 1fr; } }
+  .tiles { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; }
+  .tile .k { font-size: 12px; color: var(--muted); }
+  .tile .v { font-size: 24px; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px; min-width: 0; }
+  .panel h2 { font-size: 14px; margin: 0 0 12px; letter-spacing: .2px; }
+  .panel h2 .muted { font-weight: 400; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  input, select { width: 100%; background: var(--bg2); border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px; outline: none; }
+  input:focus, select:focus { border-color: var(--accent2); }
+  .row { display: grid; gap: 10px; grid-template-columns: 1fr 1fr; }
+  .row3 { display: grid; gap: 10px; grid-template-columns: 1fr 1fr 1fr; }
+  .btn { display: inline-flex; align-items: center; gap: 6px; padding: 9px 14px; border-radius: 9px; border: 1px solid transparent; cursor: pointer; background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #04121c; font-weight: 600; }
+  .btn.full { width: 100%; justify-content: center; margin-top: 14px; }
+  .btn.ghost { background: transparent; color: var(--text); border-color: var(--line); font-weight: 500; }
+  .btn.sm { padding: 5px 10px; font-size: 12px; }
+  .btn:disabled { opacity: .5; cursor: progress; }
+  .chip { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; letter-spacing: .3px; border: 1px solid; white-space: nowrap; }
+  .c-good { color: var(--good); border-color: #3ddc9755; background: #3ddc9714; }
+  .c-bad { color: var(--bad); border-color: #ef5d6c55; background: #ef5d6c14; }
+  .c-warn { color: var(--warn); border-color: #f4b74055; background: #f4b74014; }
+  .c-sim { color: var(--sim); border-color: #b48cff55; background: #b48cff14; }
+  .c-info { color: var(--accent2); border-color: #1fa3c955; background: #1fa3c914; }
+  .c-mute { color: var(--muted); border-color: var(--line); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: var(--muted); font-weight: 500; font-size: 12px; padding: 8px 10px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--panel); }
+  td { padding: 9px 10px; border-bottom: 1px solid #1d3a5566; vertical-align: top; }
+  tr.click { cursor: pointer; } tr.click:hover td { background: #ffffff06; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .scroll { overflow: auto; max-height: 560px; }
+  .result { margin-top: 14px; border-radius: 10px; padding: 12px 14px; border: 1px solid var(--line); background: var(--bg2); font-size: 13px; overflow-wrap: anywhere; }
+  .result.ok { border-color: #3ddc9755; } .result.err { border-color: #ef5d6c66; }
+  .result pre { margin: 6px 0 0; white-space: pre-wrap; font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; }
+  .kv div:nth-child(odd) { color: var(--muted); }
+  .copy { cursor: pointer; border-bottom: 1px dashed var(--dim); }
+  .card-visual { margin-top: 14px; border-radius: 16px; padding: 20px; aspect-ratio: 1.586; max-width: 380px; position: relative; overflow: hidden; background: linear-gradient(135deg, #0e5b73, #0a2a44 55%, #13213a); border: 1px solid #2ec4b655; }
+  .card-visual .pan { font-family: var(--mono); font-size: 20px; letter-spacing: 2px; margin-top: 46px; }
+  .card-visual .meta { display: flex; gap: 22px; margin-top: 14px; font-family: var(--mono); font-size: 13px; }
+  .card-visual .meta small { display: block; color: var(--muted); font-size: 10px; letter-spacing: 1px; }
+  .card-visual .tag { position: absolute; top: 16px; right: 16px; }
+  .card-visual .name { position: absolute; bottom: 18px; left: 20px; letter-spacing: 1px; text-transform: uppercase; font-size: 13px; }
+  .note { font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+  .toolbar input, .toolbar select { width: auto; min-width: 180px; }
+  #toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--panel2); border: 1px solid var(--line); padding: 10px 16px; border-radius: 10px; opacity: 0; transition: .2s; pointer-events: none; z-index: 20; }
+  #toast.show { opacity: 1; }
+  .empty { padding: 26px; text-align: center; color: var(--dim); }
+</style>
+</head>
+<body>
+
+<div id="lock">
+  <div class="lock-card">
+    <div class="wave"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#04121c" stroke-width="2.4" stroke-linecap="round"><path d="M2 12c2.5-3 5-3 7.5 0s5 3 7.5 0 3.5-2 5-1"/><path d="M2 17c2.5-3 5-3 7.5 0s5 3 7.5 0 3.5-2 5-1"/><path d="M2 7c2.5-3 5-3 7.5 0s5 3 7.5 0 3.5-2 5-1"/></svg></div>
+    <h1>Tidal</h1>
+    <div class="muted">Aegis Open-Loop Processor Suite</div>
+    <div class="pin-dots" id="pinDots"></div>
+    <div class="pad" id="pad"></div>
+    <div id="lockMsg" class="muted">Enter operator PIN</div>
+  </div>
+</div>
+
+<div id="app" class="hidden">
+  <header>
+    <div class="logo"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#04121c" stroke-width="2.6" stroke-linecap="round"><path d="M2 12c2.5-3 5-3 7.5 0s5 3 7.5 0 3.5-2 5-1"/><path d="M2 17c2.5-3 5-3 7.5 0s5 3 7.5 0 3.5-2 5-1"/></svg></div>
+    <div><h1>Tidal</h1><div class="sub">Aegis Open-Loop Processor Suite · <span id="ver">v8.2.0</span></div></div>
+    <div class="spacer"></div>
+    <div class="rails" id="railChips"></div>
+    <button class="btn ghost sm" id="lockBtn" title="Lock console">Lock</button>
+  </header>
+  <nav id="tabs"></nav>
+  <main>
+    <!-- Overview -->
+    <section data-tab="overview">
+      <div class="tiles" id="tiles"></div>
+      <div class="grid g2" style="margin-top:16px">
+        <div>
+          <div class="panel"><h2>Rails</h2><div id="railsTable"></div></div>
+          <div class="panel" style="margin-top:16px">
+            <h2>API access</h2>
+            <div class="muted" style="font-size:13px">Every <span class="mono">/v1</span> endpoint accepts an <span class="mono">X-API-Key</span> header. Generating a new key revokes the previous console-generated key.</div>
+            <button class="btn full" id="rotateKey">Generate API key</button>
+            <div id="rKey"></div>
+          </div>
+        </div>
+        <div class="panel"><h2>Recent ledger activity</h2><div class="scroll" id="recent"></div></div>
+      </div>
+    </section>
+
+    <!-- Accounts -->
+    <section data-tab="accounts" class="hidden">
+      <div class="grid g2">
+        <div>
+          <div class="panel">
+            <h2>Open account</h2>
+            <form id="fCreate">
+              <label>Holder name</label><input name="holder_name" required minlength="2" placeholder="Jane Treasury">
+              <label>Email</label><input name="email" type="email" placeholder="treasury@aegis.watch">
+              <div class="row">
+                <div><label>Currency</label><select name="currency"><option>CAD</option><option>USD</option></select></div>
+                <div><label>Opening balance</label><input name="initial_deposit" type="number" min="0" step="0.01" value="1000.00"></div>
+              </div>
+              <div class="row">
+                <div><label>Institution #</label><input name="institution_number" pattern="\d{3}" placeholder="999"></div>
+                <div><label>Transit #</label><input name="transit_number" pattern="\d{5}" placeholder="00012"></div>
+              </div>
+              <button class="btn full">Open account</button>
+            </form>
+            <div class="note">Opening balances are unfunded book entries on this ledger (mode BOOK_ENTRY_UNFUNDED).</div>
+            <div id="rCreate"></div>
+          </div>
+          <div class="panel" style="margin-top:16px">
+            <h2>Verify account</h2>
+            <form id="fVerify">
+              <label>Account number</label><input name="account_number" required pattern="\d{7,12}">
+              <label>Verification token</label><input name="verification_token" required class="mono">
+              <button class="btn full">Verify</button>
+            </form>
+            <div id="rVerify"></div>
+          </div>
+        </div>
+        <div class="panel">
+          <h2>Accounts <span class="muted" id="acctCount"></span></h2>
+          <div class="scroll" id="acctTable"></div>
+          <div id="acctDetail"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Cards -->
+    <section data-tab="cards" class="hidden">
+      <div class="grid g2">
+        <div class="panel">
+          <h2>Issue virtual card</h2>
+          <form id="fCard">
+            <label>Account (verified)</label><select name="account_id" class="acctSelect" data-verified="1" required></select>
+            <label>Cardholder name</label><input name="cardholder_name" required minlength="2">
+            <div class="row">
+              <div><label>BIN prefix</label><input name="bin_prefix" pattern="\d{6,8}" placeholder="499988"></div>
+              <div><label>Card PIN</label><input name="pin" required pattern="\d{4}" inputmode="numeric" maxlength="4" class="mono"></div>
+            </div>
+            <label>Spend limit (lifetime)</label><input name="spend_limit" type="number" min="0.01" step="0.01" value="10000.00">
+            <button class="btn full">Issue card</button>
+          </form>
+          <div id="rCard"></div>
+        </div>
+        <div class="panel">
+          <h2>Issued cards <span class="muted" id="cardCount"></span></h2>
+          <div class="scroll" id="cardTable"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Payment methods -->
+    <section data-tab="pms" class="hidden">
+      <div class="grid g2">
+        <div class="panel">
+          <h2>Host payment method</h2>
+          <form id="fPm">
+            <label>Account</label><select name="account_id" class="acctSelect" required></select>
+            <label>Method type</label>
+            <select name="method_type"><option>EFT_MANDATE</option><option>VIRTUAL_CARD</option><option>WALLET_TOKEN</option><option>EXTERNAL_BRIDGE</option></select>
+            <label>Label</label><input name="label" required placeholder="Payroll mandate">
+            <label>Raw identifier</label><input name="raw_identifier" required minlength="4" class="mono" placeholder="stored as HMAC hash + last 4 only">
+            <button class="btn full">Host method</button>
+          </form>
+          <div id="rPm"></div>
+        </div>
+        <div class="panel">
+          <h2>Payment methods <span class="muted" id="pmCount"></span></h2>
+          <div class="scroll" id="pmTable"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Transfers -->
+    <section data-tab="transfers" class="hidden">
+      <div class="grid g2">
+        <div class="panel">
+          <h2>Send transfer</h2>
+          <form id="fTx">
+            <label>From account (verified)</label><select name="from_account_number" class="acctSelect" data-verified="1" data-value="number" required></select>
+            <label>Rail</label>
+            <select name="rail" id="railSel">
+              <option value="INTERNAL_INSTANT">INTERNAL_INSTANT — ledger book transfer</option>
+              <option value="INTERAC_ETRANSFER">INTERAC_ETRANSFER — email (CAD)</option>
+              <option value="BANK_EFT">BANK_EFT — institution-transit-account</option>
+            </select>
+            <label id="recipLabel">Recipient account number</label><input name="recipient" required class="mono">
+            <div class="row">
+              <div><label>Recipient name</label><input name="recipient_name" placeholder="Beneficiary"></div>
+              <div><label>Amount</label><input name="amount" type="number" min="0.01" step="0.01" required></div>
+            </div>
+            <div id="interacFields" class="row hidden">
+              <div><label>Security question</label><input name="security_question" maxlength="40" placeholder="Aegis Code"></div>
+              <div><label>Security answer</label><input name="security_answer" maxlength="64" placeholder="Aegis2026"></div>
+            </div>
+            <label>Memo</label><input name="memo" maxlength="140">
+            <button class="btn full">Send</button>
+          </form>
+          <div id="rTx"></div>
+        </div>
+        <div class="panel">
+          <h2>Authorize card (JIT) <span class="muted">— ledger-side authorization test</span></h2>
+          <form id="fJit">
+            <label>PAN</label><input name="pan" required pattern="\d{16}" inputmode="numeric" maxlength="16" class="mono">
+            <div class="row3">
+              <div><label>Exp MM</label><input name="exp_month" required pattern="\d{2}" maxlength="2" class="mono"></div>
+              <div><label>Exp YY</label><input name="exp_year" required pattern="\d{2}" maxlength="2" class="mono"></div>
+              <div><label>CVC</label><input name="cvc" required pattern="\d{3}" maxlength="3" class="mono"></div>
+            </div>
+            <div class="row">
+              <div><label>PIN (optional)</label><input name="pin" pattern="\d{4}" maxlength="4" class="mono"></div>
+              <div><label>Amount</label><input name="amount" type="number" min="0.01" step="0.01" required></div>
+            </div>
+            <label>Merchant</label><input name="merchant_name" placeholder="VISA_MC_MERCHANT">
+            <button class="btn full">Authorize</button>
+          </form>
+          <div id="rJit"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Ledger -->
+    <section data-tab="ledger" class="hidden">
+      <div class="panel">
+        <div class="toolbar">
+          <h2 style="margin:0">Ledger</h2>
+          <div class="spacer" style="flex:1"></div>
+          <select id="ledgerFilter" class="acctSelect" data-value="number" data-any="1"></select>
+          <button class="btn ghost sm" id="refreshLedger">Refresh</button>
+          <button class="btn ghost sm" id="csvAll">Export CSV</button>
+          <button class="btn ghost sm" id="csvFintrac">Export FINTRAC-flagged</button>
+        </div>
+        <div class="scroll" id="ledgerTable" style="max-height:70vh"></div>
+      </div>
+    </section>
+  </main>
+</div>
+<div id="toast"></div>
+
+<script>
+(() => {
+  "use strict";
+  const $ = (s, el = document) => el.querySelector(s);
+  const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+  const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const money = (c, cur = "CAD") => (Number(c || 0) / 100).toLocaleString("en-CA", { style: "currency", currency: cur === "USD" ? "USD" : "CAD" });
+  const toCents = (v) => Math.round(parseFloat(v || "0") * 100);
+  const fmtTime = (iso) => iso ? new Date(iso).toLocaleString() : "";
+  const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now() + "-" + Math.random().toString(16).slice(2));
+  const toast = (msg) => { const t = $("#toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 1800); };
+
+  // ── session
+  const SKEY = "tidal_session";
+  const session = () => { try { const s = JSON.parse(sessionStorage.getItem(SKEY) || "null"); return s && Date.parse(s.expires_at) > Date.now() ? s : null; } catch { return null; } };
+  const lock = (msg) => { sessionStorage.removeItem(SKEY); $("#app").classList.add("hidden"); $("#lock").classList.remove("hidden"); pin = ""; drawDots(); setLockMsg(msg || "Enter operator PIN"); };
+
+  async function api(path, opts = {}) {
+    const s = session();
+    if (!s) { lock("Session expired"); throw new Error("locked"); }
+    const res = await fetch(path, { ...opts, headers: { "Content-Type": "application/json", Authorization: "Bearer " + s.token, ...(opts.headers || {}) } });
+    if (res.status === 401) { lock("Session expired"); throw new Error("locked"); }
+    const isJson = (res.headers.get("Content-Type") || "").includes("json");
+    const body = isJson ? await res.json() : await res.blob();
+    return { ok: res.ok, status: res.status, body, res };
+  }
+
+  // ── lock screen
+  let pin = "";
+  const PIN_LEN = 6;
+  const drawDots = () => { $("#pinDots").innerHTML = Array.from({ length: PIN_LEN }, (_, i) => `<span class="${i < pin.length ? "on" : ""}"></span>`).join(""); };
+  const setLockMsg = (m, bad) => { const el = $("#lockMsg"); el.textContent = m; el.style.color = bad ? "var(--bad)" : ""; };
+  $("#pad").innerHTML = ["1","2","3","4","5","6","7","8","9","⌫","0","→"].map((k) => `<button type="button" data-k="${k}">${k}</button>`).join("");
+  const press = (k) => {
+    if (k === "⌫") pin = pin.slice(0, -1);
+    else if (k === "→") return unlock();
+    else if (/^\d$/.test(k) && pin.length < 12) pin += k;
+    drawDots();
+    if (pin.length === PIN_LEN) unlock();
+  };
+  $("#pad").addEventListener("click", (e) => { const k = e.target.closest("button")?.dataset.k; if (k) press(k); });
+  document.addEventListener("keydown", (e) => {
+    if ($("#lock").classList.contains("hidden")) return;
+    if (/^\d$/.test(e.key)) press(e.key); else if (e.key === "Backspace") press("⌫"); else if (e.key === "Enter") press("→");
+  });
+  async function unlock() {
+    if (!pin) return;
+    setLockMsg("Unlocking…");
+    const res = await fetch("/ui/unlock", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pin }) });
+    const body = await res.json().catch(() => ({}));
+    pin = ""; drawDots();
+    if (res.ok && body.token) { sessionStorage.setItem(SKEY, JSON.stringify(body)); boot(); return; }
+    if (res.status === 429) setLockMsg(`Too many attempts. Retry in ${Math.ceil((body.retry_after_seconds || 900) / 60)} min.`, true);
+    else setLockMsg(body?.detail?.message ? `${body.detail.message} · ${body.detail.attempts_remaining} attempts left` : "Unlock failed", true);
+  }
+  $("#lockBtn").addEventListener("click", () => lock("Locked"));
+
+  // ── tabs
+  const TABS = [["overview", "Overview"], ["accounts", "Accounts"], ["cards", "Cards"], ["pms", "Payment methods"], ["transfers", "Transfers & auth"], ["ledger", "Ledger"]];
+  $("#tabs").innerHTML = TABS.map(([k, l]) => `<button data-t="${k}">${l}</button>`).join("");
+  const show = (t) => {
+    $$("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.t === t));
+    $$("main section").forEach((s) => s.classList.toggle("hidden", s.dataset.tab !== t));
+    location.hash = t;
+    refresh(t);
+  };
+  $("#tabs").addEventListener("click", (e) => { const t = e.target.closest("button")?.dataset.t; if (t) show(t); });
+
+  // ── renderers
+  const statusChip = (s) => {
+    const cls = { VERIFIED: "c-good", ACTIVE: "c-good", SETTLED: "c-good", APPROVED: "c-good", TRANSMITTED: "c-good", UNVERIFIED: "c-warn", PENDING: "c-warn", FROZEN: "c-info", SIMULATED: "c-sim", DECLINED: "c-bad", FAILED: "c-bad" }[s] || "c-mute";
+    return `<span class="chip ${cls}">${esc(s)}</span>`;
+  };
+  const modeChip = (m) => {
+    const sim = /PROGRAM_CORE|BRIDGE|UNFUNDED/.test(m || "");
+    const live = /^LIVE_/.test(m || "");
+    return `<span class="chip ${live ? "c-good" : sim ? "c-sim" : "c-mute"}" title="${esc(m)}">${esc(live ? m.replace("LIVE_", "LIVE · ") : m)}</span>`;
+  };
+  const table = (cols, rows, opts = {}) => rows.length
+    ? `<table><thead><tr>${cols.map((c) => `<th class="${c.num ? "num" : ""}">${c.h}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr class="${opts.click ? "click" : ""}" ${opts.click ? `data-id="${esc(opts.click(r))}"` : ""}>${cols.map((c) => `<td class="${c.num ? "num" : ""}">${c.f(r)}</td>`).join("")}</tr>`).join("")}</tbody></table>`
+    : `<div class="empty">${opts.empty || "Nothing here yet."}</div>`;
+  const resultBox = (el, ok, html, raw) => { el.innerHTML = `<div class="result ${ok ? "ok" : "err"}">${html}${raw ? `<pre>${esc(JSON.stringify(raw, null, 2))}</pre>` : ""}</div>`; };
+  const errText = (b) => {
+    const d = b?.detail;
+    if (Array.isArray(d)) return d.map((x) => `${(x.loc || []).slice(1).join(".")}: ${x.msg}`).join(" · ");
+    if (d && typeof d === "object") return d.message || JSON.stringify(d);
+    return d || "Request failed";
+  };
+
+  let ACCOUNTS = [];
+  async function loadAccounts() {
+    const r = await api("/v1/accounts");
+    if (r.ok) ACCOUNTS = r.body.data;
+    $$(".acctSelect").forEach((sel) => {
+      const verifiedOnly = sel.dataset.verified === "1";
+      const byNumber = sel.dataset.value === "number";
+      const keep = sel.value;
+      const list = ACCOUNTS.filter((a) => !verifiedOnly || a.status === "VERIFIED");
+      sel.innerHTML = (sel.dataset.any ? `<option value="">All accounts</option>` : list.length ? "" : `<option value="">${verifiedOnly ? "No verified accounts" : "No accounts"}</option>`) +
+        list.map((a) => `<option value="${esc(byNumber ? a.account_number : a.account_id)}">${esc(a.holder_name)} · ${esc(a.account_number)} · ${money(a.balance_cents, a.currency)}</option>`).join("");
+      if ([...sel.options].some((o) => o.value === keep)) sel.value = keep;
+    });
+    return ACCOUNTS;
+  }
+
+  async function renderHealth() {
+    const r = await fetch("/health").then((x) => x.json()).catch(() => null);
+    if (!r) return;
+    $("#ver").textContent = "v" + r.version;
+    const rails = r.rails;
+    const label = { card_issuing: "Cards", interac: "Interac", bank_eft: "EFT", internal_instant: "Internal" };
+    $("#railChips").innerHTML = Object.entries(rails).map(([k, v]) => `<span class="chip ${v.simulated ? "c-sim" : "c-good"}" title="${esc(v.mode)}">${label[k]} · ${v.simulated ? "SIMULATED" : "LIVE"}</span>`).join("");
+    $("#railsTable").innerHTML = table(
+      [{ h: "Rail", f: (x) => esc(label[x[0]]) }, { h: "Mode", f: (x) => modeChip(x[1].mode) }, { h: "State", f: (x) => x[1].simulated ? `<span class="chip c-sim">SIMULATED</span>` : `<span class="chip c-good">LIVE</span>` }],
+      Object.entries(rails),
+    ) + `<div class="note">Set LITHIC_API_KEY or VOPAY_ACCOUNT_ID / VOPAY_API_KEY / VOPAY_SHARED_SECRET as Worker secrets to switch a rail to live. Simulated rails never move real money.</div>`;
+    const t = r.totals || {};
+    $("#tiles").innerHTML = [
+      ["Accounts", t.accounts], ["Verified", t.verified_accounts], ["Cards issued", t.cards], ["Payment methods", t.payment_methods],
+      ["Ledger entries", t.transfers], ["FINTRAC flags", t.fintrac_flags], ["CAD on book", money(t.cad_book_cents, "CAD")], ["USD on book", money(t.usd_book_cents, "USD")],
+    ].map(([k, v]) => `<div class="tile"><div class="k">${k}</div><div class="v">${esc(v ?? 0)}</div></div>`).join("");
+  }
+
+  const ledgerCols = [
+    { h: "Time", f: (t) => `<span class="dim">${esc(fmtTime(t.created_at))}</span>` },
+    { h: "From → To", f: (t) => `<span class="mono">${esc(t.from_account)}</span> → <span class="mono">${esc(t.to_account)}</span>${t.memo ? `<div class="dim">${esc(t.memo)}</div>` : ""}` },
+    { h: "Rail", f: (t) => `<span class="mono">${esc(t.rail)}</span>` },
+    { h: "Status", f: (t) => statusChip(t.status) + (t.fintrac_flag ? ` <span class="chip c-warn" title="≥ $10,000 within 24h">FINTRAC</span>` : "") },
+    { h: "Mode", f: (t) => modeChip(t.mode) },
+    { h: "Amount", num: true, f: (t) => money(t.amount_cents, t.currency) },
+  ];
+
+  async function renderOverview() {
+    await renderHealth();
+    const r = await api("/v1/transfers?limit=12");
+    $("#recent").innerHTML = table(ledgerCols.filter((c) => c.h !== "Mode"), r.ok ? r.body.data : [], { empty: "No ledger activity yet." });
+  }
+
+  async function renderAccounts() {
+    await loadAccounts();
+    $("#acctCount").textContent = `· ${ACCOUNTS.length}`;
+    $("#acctTable").innerHTML = table([
+      { h: "Holder", f: (a) => `${esc(a.holder_name)}<div class="dim">${esc(a.email)}</div>` },
+      { h: "Account / routing", f: (a) => `<span class="mono copy" data-copy="${esc(a.account_number)}">${esc(a.account_number)}</span><div class="dim mono">${esc(a.institution_number)}-${esc(a.transit_number)} · ${esc(a.eft_routing_number)}</div>` },
+      { h: "Status", f: (a) => statusChip(a.status) },
+      { h: "Balance", num: true, f: (a) => money(a.balance_cents, a.currency) },
+    ], ACCOUNTS, { click: (a) => a.account_id, empty: "No accounts yet. Open one on the left." });
+  }
+
+  async function renderAccountDetail(id) {
+    const r = await api("/v1/accounts/" + encodeURIComponent(id));
+    if (!r.ok) return;
+    const a = r.body;
+    $("#acctDetail").innerHTML = `<div class="result" style="margin-top:16px">
+      <div style="display:flex;justify-content:space-between;align-items:center"><strong>${esc(a.holder_name)}</strong>${statusChip(a.status)}</div>
+      <div class="kv" style="margin-top:10px">
+        <div>Account ID</div><div class="mono copy" data-copy="${esc(a.account_id)}">${esc(a.account_id)}</div>
+        <div>Account #</div><div class="mono copy" data-copy="${esc(a.account_number)}">${esc(a.account_number)}</div>
+        <div>Institution / transit</div><div class="mono">${esc(a.institution_number)} / ${esc(a.transit_number)}</div>
+        <div>EFT routing</div><div class="mono copy" data-copy="${esc(a.eft_routing_number)}">${esc(a.eft_routing_number)}</div>
+        <div>Balance</div><div>${money(a.balance_cents, a.currency)}</div>
+        <div>Cards</div><div>${a.cards.length}</div><div>Payment methods</div><div>${a.payment_methods.length}</div>
+      </div>
+      <div style="margin-top:12px">${table(ledgerCols, a.transfers, { empty: "No transfers." })}</div></div>`;
+  }
+
+  async function renderCards() {
+    await loadAccounts();
+    const r = await api("/v1/cards");
+    const cards = r.ok ? r.body.data : [];
+    $("#cardCount").textContent = `· ${cards.length}`;
+    const owner = Object.fromEntries(ACCOUNTS.map((a) => [a.account_id, a]));
+    $("#cardTable").innerHTML = table([
+      { h: "Card", f: (c) => `<span class="mono">${esc(c.pan_masked)}</span><div class="dim">${esc(c.cardholder_name)} · ${esc(c.exp_month)}/${esc(c.exp_year)}</div>` },
+      { h: "Account", f: (c) => `<span class="mono">${esc(owner[c.account_id]?.account_number || c.account_id)}</span>` },
+      { h: "Mode", f: (c) => modeChip(c.card_mode) },
+      { h: "Limit", num: true, f: (c) => money(c.spend_limit_cents, owner[c.account_id]?.currency) },
+      { h: "Status", f: (c) => statusChip(c.status) },
+      { h: "", f: (c) => `<button class="btn ghost sm" data-card="${esc(c.card_id)}" data-to="${c.status === "ACTIVE" ? "FROZEN" : "ACTIVE"}">${c.status === "ACTIVE" ? "Freeze" : "Unfreeze"}</button>` },
+    ], cards, { empty: "No cards issued yet." });
+  }
+
+  async function renderPms() {
+    await loadAccounts();
+    const r = await api("/v1/payment-methods");
+    const pms = r.ok ? r.body.data : [];
+    $("#pmCount").textContent = `· ${pms.length}`;
+    const owner = Object.fromEntries(ACCOUNTS.map((a) => [a.account_id, a]));
+    $("#pmTable").innerHTML = table([
+      { h: "Label", f: (p) => esc(p.label) },
+      { h: "Type", f: (p) => `<span class="mono">${esc(p.method_type)}</span>` },
+      { h: "Last 4", f: (p) => `<span class="mono">•••• ${esc(p.last4)}</span>` },
+      { h: "Account", f: (p) => `<span class="mono">${esc(owner[p.account_id]?.account_number || p.account_id)}</span>` },
+      { h: "Status", f: (p) => statusChip(p.status) },
+    ], pms, { empty: "No hosted payment methods yet." });
+  }
+
+  async function renderLedger() {
+    await loadAccounts();
+    const acct = $("#ledgerFilter").value;
+    const r = await api("/v1/transfers?limit=1000" + (acct ? "&account_number=" + encodeURIComponent(acct) : ""));
+    $("#ledgerTable").innerHTML = table([{ h: "Transfer", f: (t) => `<span class="mono dim">${esc(t.transfer_id)}</span>` }, ...ledgerCols], r.ok ? r.body.data : [], { empty: "No ledger entries." });
+  }
+
+  async function refresh(t) {
+    try {
+      if (t === "overview") await renderOverview();
+      else if (t === "accounts") await renderAccounts();
+      else if (t === "cards") await renderCards();
+      else if (t === "pms") await renderPms();
+      else if (t === "transfers") { await loadAccounts(); await renderHealth(); }
+      else if (t === "ledger") await renderLedger();
+    } catch (e) { if (e.message !== "locked") console.error(e); }
+  }
+
+  // ── forms
+  const formData = (f) => Object.fromEntries([...new FormData(f).entries()].map(([k, v]) => [k, typeof v === "string" ? v.trim() : v]));
+  const prune = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== "" && v !== undefined));
+  async function submit(form, path, payload, out, onOk) {
+    const btn = $("button", form); btn.disabled = true;
+    try {
+      const r = await api(path, { method: "POST", body: JSON.stringify(payload) });
+      if (r.ok) onOk(r.body); else resultBox(out, false, `<strong>${r.status}</strong> · ${esc(errText(r.body))}`);
+      return r;
+    } catch (e) { if (e.message !== "locked") resultBox(out, false, esc(e.message)); }
+    finally { btn.disabled = false; }
+  }
+
+  $("#fCreate").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const d = formData(e.target);
+    const payload = prune({ holder_name: d.holder_name, email: d.email, currency: d.currency, institution_number: d.institution_number, transit_number: d.transit_number, initial_deposit_cents: toCents(d.initial_deposit) });
+    await submit(e.target, "/v1/accounts", payload, $("#rCreate"), (a) => {
+      resultBox($("#rCreate"), true, `<strong>Account opened</strong> ${statusChip(a.status)}<div class="kv" style="margin-top:8px">
+        <div>Account #</div><div class="mono copy" data-copy="${esc(a.account_number)}">${esc(a.account_number)}</div>
+        <div>EFT routing</div><div class="mono">${esc(a.eft_routing_number)}</div>
+        <div>Verification token</div><div class="mono copy" data-copy="${esc(a.verification_token)}">${esc(a.verification_token)}</div>
+        <div>Balance</div><div>${money(a.balance_cents, a.currency)}</div></div>`);
+      $("#fVerify [name=account_number]").value = a.account_number;
+      $("#fVerify [name=verification_token]").value = a.verification_token;
+      e.target.reset();
+      renderAccounts();
+    });
+  });
+
+  $("#fVerify").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await submit(e.target, "/v1/accounts/verify", formData(e.target), $("#rVerify"), (a) => {
+      resultBox($("#rVerify"), true, `<strong>${esc(a.account_number)}</strong> ${statusChip(a.status)}${a.already_verified ? ' <span class="dim">already verified</span>' : ""}`);
+      renderAccounts().then(() => {
+        // Pre-select the just-verified account in the card and transfer forms.
+        $$(".acctSelect[data-verified='1']").forEach((sel) => { sel.value = sel.dataset.value === "number" ? a.account_number : a.account_id; });
+      });
+    });
+  });
+
+  $("#acctTable").addEventListener("click", (e) => { if (e.target.closest(".copy")) return; const id = e.target.closest("tr[data-id]")?.dataset.id; if (id) renderAccountDetail(id); });
+
+  $("#fCard").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const d = formData(e.target);
+    const payload = prune({ account_id: d.account_id, cardholder_name: d.cardholder_name, bin_prefix: d.bin_prefix, pin: d.pin, spend_limit_cents: toCents(d.spend_limit) });
+    await submit(e.target, "/v1/cards", payload, $("#rCard"), (c) => {
+      const pan = c.pan ? c.pan.replace(/(\d{4})(?=\d)/g, "$1 ") : c.pan_masked;
+      $("#rCard").innerHTML = `<div class="card-visual">
+          <span class="tag chip ${c.simulated ? "c-sim" : "c-good"}">${c.simulated ? "SIMULATED" : "LIVE · LITHIC"}</span>
+          <div class="dim" style="font-size:12px;letter-spacing:1px">TIDAL · AEGIS</div>
+          <div class="pan copy" data-copy="${esc(c.pan || "")}">${esc(pan)}</div>
+          <div class="meta"><div><small>EXP</small>${esc(c.exp_month)}/${esc(c.exp_year)}</div><div><small>CVC</small><span class="copy" data-copy="${esc(c.cvc || "")}">${esc(c.cvc || "•••")}</span></div><div><small>LIMIT</small>${money(c.spend_limit_cents)}</div></div>
+          <div class="name">${esc(c.cardholder_name)}</div></div>
+        <div class="note">${esc(c.network_note)}<br>${esc(c.sensitive_data_notice)}</div>`;
+      $("#fJit [name=pan]").value = c.pan || "";
+      $("#fJit [name=exp_month]").value = c.exp_month;
+      $("#fJit [name=exp_year]").value = c.exp_year;
+      $("#fJit [name=cvc]").value = c.cvc || "";
+      e.target.reset();
+      renderCards();
+    });
+  });
+
+  $("#cardTable").addEventListener("click", async (e) => {
+    const b = e.target.closest("button[data-card]"); if (!b) return;
+    b.disabled = true;
+    const r = await api("/v1/cards/status", { method: "POST", body: JSON.stringify({ card_id: b.dataset.card, status: b.dataset.to }) }).catch(() => null);
+    if (r?.ok) toast(`Card ${b.dataset.to === "FROZEN" ? "frozen" : "unfrozen"}`);
+    renderCards();
+  });
+
+  $("#fPm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await submit(e.target, "/v1/payment-methods", formData(e.target), $("#rPm"), (p) => {
+      resultBox($("#rPm"), true, `<strong>${esc(p.label)}</strong> hosted · <span class="mono">${esc(p.method_type)} •••• ${esc(p.last4)}</span>`);
+      e.target.reset(); renderPms();
+    });
+  });
+
+  const railHints = { INTERNAL_INSTANT: "Recipient account number", INTERAC_ETRANSFER: "Recipient email", BANK_EFT: "Recipient institution-transit-account (e.g. 999-00012-1234567)" };
+  $("#railSel").addEventListener("change", (e) => {
+    $("#recipLabel").textContent = railHints[e.target.value];
+    $("#interacFields").classList.toggle("hidden", e.target.value !== "INTERAC_ETRANSFER");
+  });
+
+  $("#fTx").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const d = formData(e.target);
+    const payload = prune({ idempotency_key: uuid(), from_account_number: d.from_account_number, rail: d.rail, recipient: d.recipient, recipient_name: d.recipient_name, amount_cents: toCents(d.amount), memo: d.memo,
+      security_question: d.rail === "INTERAC_ETRANSFER" ? d.security_question : "", security_answer: d.rail === "INTERAC_ETRANSFER" ? d.security_answer : "" });
+    await submit(e.target, "/v1/transfers", payload, $("#rTx"), (t) => {
+      resultBox($("#rTx"), true, `<strong>${money(t.amount_cents, t.currency)}</strong> ${statusChip(t.status)} ${modeChip(t.mode)}${t.fintrac_flag ? ' <span class="chip c-warn">FINTRAC</span>' : ""}
+        <div class="kv" style="margin-top:8px"><div>Transfer</div><div class="mono">${esc(t.transfer_id)}</div>${t.ref ? `<div>Reference</div><div class="mono">${esc(t.ref)}</div>` : ""}</div>${t.note ? `<div class="note">${esc(t.note)}</div>` : ""}`);
+      loadAccounts();
+    });
+  });
+
+  $("#fJit").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const d = formData(e.target);
+    const payload = prune({ idempotency_key: uuid(), pan: d.pan, exp_month: d.exp_month, exp_year: d.exp_year, cvc: d.cvc, pin: d.pin, amount_cents: toCents(d.amount), merchant_name: d.merchant_name });
+    const btn = $("button", e.target); btn.disabled = true;
+    try {
+      const r = await api("/v1/auth/jit", { method: "POST", body: JSON.stringify(payload) });
+      const a = r.body;
+      if (r.ok && a.approved) resultBox($("#rJit"), true, `<span class="chip c-good">APPROVED</span> <strong>${money(a.amount_cents, a.currency)}</strong> at ${esc(a.merchant_name)}
+        <div class="kv" style="margin-top:8px"><div>Auth code</div><div class="mono">${esc(a.auth_code)}</div><div>Available</div><div>${money(a.available_balance_cents, a.currency)}</div></div>
+        ${a.fintrac_flag ? '<div class="note"><span class="chip c-warn">FINTRAC</span> ≥ $10,000 within 24h</div>' : ""}<div class="note">${esc(a.network_note)}</div>`);
+      else if (r.status === 402) resultBox($("#rJit"), false, `<span class="chip c-bad">DECLINED</span> <span class="mono">${esc(a.decline_reason || a.transfer?.memo || "")}</span>`);
+      else resultBox($("#rJit"), false, `<strong>${r.status}</strong> · ${esc(errText(a))}`);
+      loadAccounts();
+    } catch (err) { if (err.message !== "locked") resultBox($("#rJit"), false, esc(err.message)); }
+    finally { btn.disabled = false; }
+  });
+
+  $("#rotateKey").addEventListener("click", async (e) => {
+    if (!confirm("Generate a new API key? Any previous console-generated key stops working immediately.")) return;
+    e.target.disabled = true;
+    try {
+      const r = await api("/v1/admin/api-key/rotate", { method: "POST", body: "{}" });
+      if (!r.ok) return resultBox($("#rKey"), false, esc(errText(r.body)));
+      const k = r.body.api_key;
+      resultBox($("#rKey"), true, `<strong>New API key</strong> <span class="dim">(shown once — click to copy)</span>
+        <div class="mono copy" data-copy="${esc(k)}" style="margin-top:6px">${esc(k)}</div>
+        <pre>curl -H "X-API-Key: ${esc(k)}" ${esc(location.origin)}/v1/accounts</pre>`);
+    } catch (err) { if (err.message !== "locked") resultBox($("#rKey"), false, esc(err.message)); }
+    finally { e.target.disabled = false; }
+  });
+
+  $("#ledgerFilter").addEventListener("change", renderLedger);
+  $("#refreshLedger").addEventListener("click", renderLedger);
+  async function downloadCsv(fintrac) {
+    const r = await api("/v1/ledger/export.csv" + (fintrac ? "?fintrac=1" : ""));
+    if (!r.ok) return toast("Export failed");
+    const name = (r.res.headers.get("Content-Disposition") || "").match(/filename="([^"]+)"/)?.[1] || "tidal-ledger.csv";
+    const a = document.createElement("a"); a.href = URL.createObjectURL(r.body); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  }
+  $("#csvAll").addEventListener("click", () => downloadCsv(false));
+  $("#csvFintrac").addEventListener("click", () => downloadCsv(true));
+
+  document.addEventListener("click", (e) => {
+    const c = e.target.closest(".copy[data-copy]"); if (!c || !c.dataset.copy) return;
+    navigator.clipboard?.writeText(c.dataset.copy).then(() => toast("Copied"));
+  });
+
+  // ── boot
+  function boot() {
+    $("#lock").classList.add("hidden");
+    $("#app").classList.remove("hidden");
+    const t = (location.hash || "#overview").slice(1);
+    show(TABS.some(([k]) => k === t) ? t : "overview");
+  }
+  drawDots();
+  if (session()) boot();
+})();
+</script>
+</body>
+</html>

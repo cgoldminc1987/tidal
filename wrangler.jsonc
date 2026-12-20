@@ -1,0 +1,26 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tidal",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tidal-db",
+      "database_id": "d2256768-85ec-4426-a939-5a18d018faaf",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // Non-secret program config (same defaults as the original install script).
+  // Secrets (GATEWAY_API_KEY, WEBHOOK_SIGNING_SECRET, VAULT_KEY, UI_LOCK_PIN,
+  // LITHIC_API_KEY, VOPAY_*) are set with `wrangler secret put`.
+  "vars": {
+    "SPONSOR_BIN": "499988",
+    "INSTITUTION_CODE": "999",
+    "TRANSIT_CODE": "00012",
+    "LITHIC_ENV": "production",
+    "VOPAY_ENV": "production"
+  }
+}

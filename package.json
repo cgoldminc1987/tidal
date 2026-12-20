@@ -1,0 +1,29 @@
+{
+  "name": "tidal",
+  "version": "8.2.0",
+  "private": true,
+  "description": "Tidal — Aegis Open-Loop Processor Suite on Cloudflare Workers + D1 (accounts, virtual cards, JIT auth, Interac/EFT/internal rails, FINTRAC flags, CSV ledger).",
+  "scripts": {
+    "dev": "wrangler dev",
+    "typecheck": "tsc -p .",
+    "db:migrations:apply": "wrangler d1 migrations apply DB --remote",
+    "deploy": "npm run db:migrations:apply && wrangler deploy",
+    "oneclick": "bash ./deploy.sh",
+    "smoke": "node test/smoke.mjs"
+  },
+  "cloudflare": {
+    "bindings": {
+      "UI_LOCK_PIN": {
+        "description": "Operator PIN for the web console (choose your own; 6 digits works with the on-screen keypad). Everything else (API key, signing keys) is generated automatically on first run."
+      },
+      "DB": {
+        "description": "D1 ledger database (created automatically)."
+      }
+    }
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "typescript": "^7.1.2",
+    "wrangler": "^4.176.0"
+  }
+}
