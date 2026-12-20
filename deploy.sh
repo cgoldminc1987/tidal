@@ -20,7 +20,7 @@
 #   UI_LOCK_PIN             console PIN (random 6 digits if unset; used only on first deploy)
 #   LITHIC_API_KEY, LITHIC_ENV=production|sandbox          → live card issuing
 #   VOPAY_ACCOUNT_ID, VOPAY_API_KEY, VOPAY_SHARED_SECRET,
-#   VOPAY_ENV=production|sandbox                            → live Interac e-Transfer
+#   VOPAY_API_BASE (host VoPay gave you; or VOPAY_ENV=sandbox)  → live Interac e-Transfer + bank EFT
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -86,7 +86,7 @@ if ! has GATEWAY_API_KEY;        then v="sk_live_aegis_$(rand_hex 16)"; put GATE
 if ! has WEBHOOK_SIGNING_SECRET; then v="whsec_aegis_$(rand_hex 16)";   put WEBHOOK_SIGNING_SECRET "$v"; NEW_CREDS+="WEBHOOK_SIGNING_SECRET=$v"$'\n'; fi
 if ! has VAULT_KEY;              then v="$(rand_b64 32)";               put VAULT_KEY "$v"; NEW_CREDS+="VAULT_KEY=$v"$'\n'; fi
 if ! has UI_LOCK_PIN;            then v="${UI_LOCK_PIN:-$(node -e "console.log(String(require('crypto').randomInt(0,1e6)).padStart(6,'0'))")}"; put UI_LOCK_PIN "$v"; NEW_CREDS+="UI_LOCK_PIN=$v"$'\n'; NEW_PIN="$v"; fi
-for k in LITHIC_API_KEY VOPAY_ACCOUNT_ID VOPAY_API_KEY VOPAY_SHARED_SECRET; do
+for k in LITHIC_API_KEY VOPAY_ACCOUNT_ID VOPAY_API_KEY VOPAY_SHARED_SECRET VOPAY_API_BASE; do
   if [ -n "${!k:-}" ]; then put "$k" "${!k}"; echo "setting $k from environment"; fi
 done
 if [ "$(cat "$SECRETS_JSON")" != "{}" ]; then

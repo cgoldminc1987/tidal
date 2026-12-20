@@ -29,16 +29,39 @@ test. Running it again is safe: it never rotates existing secrets.
 
 Optional environment variables for `deploy.sh`: `CLOUDFLARE_ACCOUNT_ID`, `WORKER_NAME`,
 `DB_NAME`, `UI_LOCK_PIN`, `LITHIC_API_KEY`, `VOPAY_ACCOUNT_ID`, `VOPAY_API_KEY`,
-`VOPAY_SHARED_SECRET`.
+`VOPAY_SHARED_SECRET`, `VOPAY_API_BASE`.
 
 ## Live vs simulated rails
 
 | Rail | Live when | Otherwise |
 |---|---|---|
 | Card issuing | `LITHIC_API_KEY` secret set (`LITHIC_ENV` = `production` \| `sandbox`) | `AEGIS_PROGRAM_CORE`: Luhn-valid numbers that work only on this ledger |
-| Interac e-Transfer | `VOPAY_ACCOUNT_ID`, `VOPAY_API_KEY`, `VOPAY_SHARED_SECRET` set (`VOPAY_ENV`) | `AEGIS_INTERAC_BRIDGE`: simulated, no e-Transfer is sent |
-| Bank EFT | No provider is wired in yet | Recipients on this ledger settle as book transfers; external recipients are simulated |
+| Interac e-Transfer (send) | `VOPAY_ACCOUNT_ID`, `VOPAY_API_KEY`, `VOPAY_SHARED_SECRET` **and** `VOPAY_API_BASE` set | `AEGIS_INTERAC_BRIDGE`: simulated, no e-Transfer is sent |
+| Bank EFT (CAD payout) | Same four VoPay values | `AEGIS_EFT_BRIDGE`: simulated. Recipients on this ledger always settle as book transfers |
 | Internal instant | Always live, as a book transfer on this ledger | — |
+
+### Getting VoPay
+
+VoPay issues an **Account ID, API key, shared secret and API host** after it approves your
+business (its own KYB onboarding). Nothing in this repo can shortcut that. Once you have them:
+
+```bash
+npx wrangler secret put VOPAY_ACCOUNT_ID
+npx wrangler secret put VOPAY_API_KEY
+npx wrangler secret put VOPAY_SHARED_SECRET
+npx wrangler secret put VOPAY_API_BASE      # the host VoPay gave you, e.g. https://<your-host>.vopay.com
+```
+
+For VoPay's test server, skip `VOPAY_API_BASE` and set `VOPAY_ENV` to `sandbox` in
+`wrangler.jsonc`. Tidal never guesses a production host. Without `VOPAY_API_BASE` (or
+sandbox) the rails stay simulated and `/health` says what is missing.
+
+Live payout behaviour: funds are reserved first (`PENDING`), then VoPay is called.
+- **Accepted** → `TRANSMITTED` (VoPay accepted it; an EFT can still be returned by the receiving bank later).
+- **Refused** (HTTP 4xx or `Success: false`) → `FAILED` and the debit is reversed.
+- **Unknown** (timeout, HTTP 5xx, unreadable reply) → stays `PENDING`, funds stay held, API answers **202**. Check the VoPay dashboard for the client reference (the transfer ID) before doing anything else. It is never reversed on a guess, and a retry with the same idempotency key does not resend.
+
+Not built yet: VoPay status webhooks, so `TRANSMITTED` does not flip to settled or returned by itself.
 
 Every response and every ledger row carries `mode`, and `simulated: true` wherever no
 real money moved. When a live provider is configured and rejects a call, the API
@@ -87,4 +110,6 @@ npm install
 npx wrangler d1 migrations apply DB --local
 npx wrangler dev                      # http://127.0.0.1:8787
 TIDAL_URL=http://127.0.0.1:8787 TIDAL_API_KEY=... npm run smoke   # 30 end-to-end checks
+# VoPay rails against a local mock (see the header of test/vopay.mjs for the .dev.vars it needs):
+TIDAL_URL=http://127.0.0.1:8787 TIDAL_API_KEY=... npm run test:vopay   # 15 checks
 ```

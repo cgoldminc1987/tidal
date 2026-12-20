@@ -2,14 +2,15 @@
   "name": "tidal",
   "version": "8.2.0",
   "private": true,
-  "description": "Tidal — Aegis Open-Loop Processor Suite on Cloudflare Workers + D1 (accounts, virtual cards, JIT auth, Interac/EFT/internal rails, FINTRAC flags, CSV ledger).",
+  "description": "Tidal \u2014 Aegis Open-Loop Processor Suite on Cloudflare Workers + D1 (accounts, virtual cards, JIT auth, Interac/EFT/internal rails, FINTRAC flags, CSV ledger).",
   "scripts": {
     "dev": "wrangler dev",
     "typecheck": "tsc -p .",
     "db:migrations:apply": "wrangler d1 migrations apply DB --remote",
     "deploy": "npm run db:migrations:apply && wrangler deploy",
     "oneclick": "bash ./deploy.sh",
-    "smoke": "node test/smoke.mjs"
+    "smoke": "node test/smoke.mjs",
+    "test:vopay": "node test/vopay.mjs"
   },
   "cloudflare": {
     "bindings": {

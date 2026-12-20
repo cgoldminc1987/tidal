@@ -407,7 +407,7 @@
     $("#railsTable").innerHTML = table(
       [{ h: "Rail", f: (x) => esc(label[x[0]]) }, { h: "Mode", f: (x) => modeChip(x[1].mode) }, { h: "State", f: (x) => x[1].simulated ? `<span class="chip c-sim">SIMULATED</span>` : `<span class="chip c-good">LIVE</span>` }],
       Object.entries(rails),
-    ) + `<div class="note">Set LITHIC_API_KEY or VOPAY_ACCOUNT_ID / VOPAY_API_KEY / VOPAY_SHARED_SECRET as Worker secrets to switch a rail to live. Simulated rails never move real money.</div>`;
+    ) + `<div class="note">Set LITHIC_API_KEY (cards) or VOPAY_ACCOUNT_ID / VOPAY_API_KEY / VOPAY_SHARED_SECRET / VOPAY_API_BASE (Interac + bank EFT) as Worker secrets to switch a rail to live. Simulated rails never move real money.</div>`;
     const t = r.totals || {};
     $("#tiles").innerHTML = [
       ["Accounts", t.accounts], ["Verified", t.verified_accounts], ["Cards issued", t.cards], ["Payment methods", t.payment_methods],

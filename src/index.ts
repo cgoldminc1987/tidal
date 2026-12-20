@@ -28,6 +28,7 @@ export interface Env {
   VOPAY_ACCOUNT_ID?: string;
   VOPAY_API_KEY?: string;
   VOPAY_SHARED_SECRET?: string;
+  VOPAY_API_BASE?: string;
   VOPAY_ENV?: string;
 }
 
@@ -582,48 +583,105 @@ async function baasMintCard(env: Env, holderName: string, limitCents: number) {
   } as const;
 }
 
-function vopayConfigured(env: Env): boolean {
+/**
+ * VoPay host. VoPay issues the production host with your account, so it must be
+ * set explicitly (VOPAY_API_BASE). The sandbox host is documented and is used
+ * when VOPAY_ENV=sandbox and no base is given. We never guess a production host.
+ */
+function vopayBase(env: Env): string | null {
+  const explicit = env.VOPAY_API_BASE?.trim();
+  if (explicit) return explicit.replace(/\/+$/, "").replace(/\/api\/v2$/, "");
+  if (env.VOPAY_ENV === "sandbox") return "https://earthnode-dev.vopay.com";
+  return null;
+}
+
+function vopayHasKeys(env: Env): boolean {
   return Boolean(env.VOPAY_API_KEY?.trim() && env.VOPAY_ACCOUNT_ID?.trim() && env.VOPAY_SHARED_SECRET?.trim());
 }
 
-/** Python parity: baas_send_interac — VoPay interac/bulk-payout. */
+/** Live only when all three credentials AND a host are present. */
+function vopayConfigured(env: Env): boolean {
+  return vopayHasKeys(env) && vopayBase(env) !== null;
+}
+
+/** The provider may or may not have acted (timeout, 5xx, unreadable reply): never reverse the debit on this. */
+class ProviderUncertain extends Error {}
+
+/** Signed VoPay API v2 call: form-encoded POST with AccountID, Key, Signature = sha1(apiKey + sharedSecret + UTC date). */
+async function vopayPost(env: Env, endpoint: string, fields: Record<string, string | undefined>): Promise<any> {
+  const base = vopayBase(env);
+  if (!vopayHasKeys(env) || !base) throw new HttpError(503, "VoPay is not configured (needs VOPAY_ACCOUNT_ID, VOPAY_API_KEY, VOPAY_SHARED_SECRET and VOPAY_API_BASE)");
+  const apiKey = env.VOPAY_API_KEY!.trim();
+  const signature = await sha1Hex(apiKey + env.VOPAY_SHARED_SECRET!.trim() + new Date().toISOString().slice(0, 10));
+  const form = new URLSearchParams({ AccountID: env.VOPAY_ACCOUNT_ID!.trim(), Key: apiKey, Signature: signature });
+  for (const [k, v] of Object.entries(fields)) if (v !== undefined && v !== "") form.set(k, v);
+
+  let r: Response;
+  try {
+    r = await fetch(`${base}/api/v2/${endpoint}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+      body: form.toString(),
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (e) {
+    throw new ProviderUncertain(`VoPay did not answer (${e instanceof Error ? e.name : "network error"})`);
+  }
+  const text = await r.text();
+  let d: any = null;
+  try {
+    d = JSON.parse(text);
+  } catch {
+    /* non-JSON */
+  }
+  if (r.status >= 500) throw new ProviderUncertain(`VoPay returned HTTP ${r.status}`);
+  if (r.status >= 400 || (d && (d.Success === false || d.Success === "false"))) {
+    throw new HttpError(502, { message: `VoPay refused ${endpoint}`, provider_status: r.status, provider_error: d?.ErrorMessage ?? text.slice(0, 300) });
+  }
+  if (!d || d.TransactionID === undefined || d.TransactionID === null) throw new ProviderUncertain("VoPay reply had no TransactionID");
+  return d;
+}
+
+/** Python parity: baas_send_interac — VoPay interac/bulk-payout (sends money; recipient answers the security question). */
 async function vopaySendInterac(
   env: Env,
   args: { name: string; email: string; amountCents: number; question: string; answer: string; reference: string; idempotencyKey: string },
 ): Promise<{ ref: string; status: string }> {
-  const apiKey = env.VOPAY_API_KEY!.trim();
-  const secret = env.VOPAY_SHARED_SECRET!.trim();
-  const date = new Date().toISOString().slice(0, 10); // YYYY-MM-DD (UTC)
-  const signature = await sha1Hex(apiKey + secret + date);
-  const base = env.VOPAY_ENV === "sandbox" ? "https://earthnode-dev.vopay.com/api/v2" : "https://earthnode.vopay.com/api/v2";
-  const form = new URLSearchParams({
-    AccountID: env.VOPAY_ACCOUNT_ID!.trim(),
-    Key: apiKey,
-    Signature: signature,
+  const d = await vopayPost(env, "interac/bulk-payout", {
     Amount: (args.amountCents / 100).toFixed(2),
     Currency: "CAD",
     RecipientName: args.name,
     EmailAddress: args.email,
     Question: args.question,
     Answer: args.answer,
-    ClientReferenceNumber: args.reference,
+    ClientReferenceNumber: args.reference.slice(0, 50),
     IdempotencyKey: args.idempotencyKey,
   });
-  const r = await fetch(`${base}/interac/bulk-payout`, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
-    body: form.toString(),
+  return { ref: String(d.TransactionID), status: String(d.TransactionStatus ?? "requested") };
+}
+
+const COMPANY_WORDS = /\b(inc|incorporated|ltd|limited|corp|corporation|co|llc|llp|society|association|assoc|foundation|trust|holdings|enterprises|ventures|group|bank|credit union)\b\.?/i;
+
+/** VoPay EFT payout to a Canadian bank account (institution + transit + account) from the VoPay balance. */
+async function vopayEftWithdraw(
+  env: Env,
+  args: { name: string; institution: string; transit: string; account: string; amountCents: number; reference: string; idempotencyKey: string; memo: string | null },
+): Promise<{ ref: string; status: string }> {
+  const parts = args.name.trim().split(/\s+/);
+  const person = parts.length >= 2 && !COMPANY_WORDS.test(args.name);
+  const d = await vopayPost(env, "eft/withdraw", {
+    Amount: (args.amountCents / 100).toFixed(2),
+    Currency: "CAD",
+    ClientReferenceNumber: args.reference.slice(0, 50),
+    IdempotencyKey: args.idempotencyKey,
+    FirstName: person ? parts[0] : undefined,
+    LastName: person ? parts.slice(1).join(" ") : undefined,
+    CompanyName: person ? undefined : args.name.trim(),
+    FinancialInstitutionNumber: args.institution,
+    BranchTransitNumber: args.transit,
+    AccountNumber: args.account,
+    Notes: args.memo?.slice(0, 200),
   });
-  const text = await r.text();
-  let d: any = {};
-  try {
-    d = JSON.parse(text);
-  } catch {
-    /* non-JSON */
-  }
-  if (!r.ok || d.Success === false || d.Success === "false" || !d.TransactionID) {
-    throw new HttpError(502, { message: "VoPay Interac e-Transfer failed", provider_status: r.status, provider_error: d?.ErrorMessage ?? text.slice(0, 300) });
-  }
   return { ref: String(d.TransactionID), status: String(d.TransactionStatus ?? "requested") };
 }
 
@@ -956,6 +1014,41 @@ async function railTransfer(req: Request, env: Env): Promise<Response> {
   };
   const dupResponse = async () => json({ deduplicated: true, transfer: await findTransferByIdem(env, b.idempotency_key) });
 
+  /**
+   * Live VoPay rail: reserve the funds first (PENDING), call VoPay, then
+   *  • success            → TRANSMITTED (accepted by VoPay; EFT can still be returned later)
+   *  • explicit refusal   → FAILED and the debit is reversed
+   *  • outcome unknown    → stays PENDING and funds stay held (never reversed on a guess)
+   */
+  const liveVopay = async (o: { toAccount: string; mode: string; recipient: string; send: () => Promise<{ ref: string; status: string }> }) => {
+    if ((await run({ ...common, toAccount: o.toAccount, externalRef: null, status: "PENDING", mode: o.mode })) === "dup") return dupResponse();
+    try {
+      const res = await o.send();
+      await env.DB.prepare("UPDATE ledger_transfers SET status = 'TRANSMITTED', external_ref = ?1 WHERE transfer_id = ?2").bind(res.ref, transferId).run();
+      return json({ transfer_id: transferId, status: "TRANSMITTED", provider_status: res.status, rail: b.rail, mode: o.mode, simulated: false, ref: res.ref, recipient: o.recipient, amount_cents: b.amount_cents, currency: "CAD", fintrac_flag: fintrac }, 201);
+    } catch (e) {
+      if (e instanceof ProviderUncertain) {
+        return json(
+          {
+            transfer_id: transferId,
+            status: "PENDING",
+            rail: b.rail,
+            mode: o.mode,
+            simulated: false,
+            funds_held: true,
+            detail: `${e.message}. VoPay may or may not have processed this transfer, so the funds stay held and nothing was reversed. Check the VoPay dashboard for client reference ${transferId} before retrying, and do not resend under a new idempotency key.`,
+          },
+          202,
+        );
+      }
+      await env.DB.batch([
+        env.DB.prepare("UPDATE ledger_transfers SET status = 'FAILED' WHERE transfer_id = ?1").bind(transferId),
+        env.DB.prepare("UPDATE accounts SET balance_cents = balance_cents + ?1 WHERE account_id = ?2").bind(b.amount_cents, from.account_id),
+      ]);
+      throw e;
+    }
+  };
+
   // ── INTERNAL_INSTANT: book transfer between two accounts on this ledger
   if (b.rail === "INTERNAL_INSTANT") {
     const to = await env.DB.prepare("SELECT * FROM accounts WHERE account_number = ?1").bind(b.recipient).first<Account>();
@@ -977,27 +1070,21 @@ async function railTransfer(req: Request, env: Env): Promise<Response> {
       return json({ transfer_id: transferId, status: "SIMULATED", rail: b.rail, mode: "AEGIS_INTERAC_BRIDGE", simulated: true, ref, recipient: b.recipient, amount_cents: b.amount_cents, currency: "CAD", fintrac_flag: fintrac, note: "SIMULATED: VoPay is not configured, so no Interac e-Transfer was sent. The ledger was debited for testing." }, 201);
     }
 
-    // Live: reserve funds first (PENDING), call VoPay, then settle or reverse.
-    if ((await run({ ...common, toAccount: `INTERAC:${b.recipient}`, externalRef: null, status: "PENDING", mode: "LIVE_VOPAY_INTERAC" })) === "dup") return dupResponse();
-    try {
-      const res = await vopaySendInterac(env, {
-        name: b.recipient_name,
-        email: b.recipient,
-        amountCents: b.amount_cents,
-        question: b.security_question,
-        answer: b.security_answer,
-        reference: transferId,
-        idempotencyKey: b.idempotency_key,
-      });
-      await env.DB.prepare("UPDATE ledger_transfers SET status = 'TRANSMITTED', external_ref = ?1 WHERE transfer_id = ?2").bind(res.ref, transferId).run();
-      return json({ transfer_id: transferId, status: "TRANSMITTED", provider_status: res.status, rail: b.rail, mode: "LIVE_VOPAY_INTERAC", simulated: false, ref: res.ref, recipient: b.recipient, amount_cents: b.amount_cents, currency: "CAD", fintrac_flag: fintrac }, 201);
-    } catch (e) {
-      await env.DB.batch([
-        env.DB.prepare("UPDATE ledger_transfers SET status = 'FAILED' WHERE transfer_id = ?1").bind(transferId),
-        env.DB.prepare("UPDATE accounts SET balance_cents = balance_cents + ?1 WHERE account_id = ?2").bind(b.amount_cents, from.account_id),
-      ]);
-      throw e;
-    }
+    return liveVopay({
+      toAccount: `INTERAC:${b.recipient}`,
+      mode: "LIVE_VOPAY_INTERAC",
+      recipient: b.recipient,
+      send: () =>
+        vopaySendInterac(env, {
+          name: b.recipient_name,
+          email: b.recipient,
+          amountCents: b.amount_cents,
+          question: b.security_question,
+          answer: b.security_answer,
+          reference: transferId,
+          idempotencyKey: b.idempotency_key,
+        }),
+    });
   }
 
   // ── BANK_EFT: recipient is institution-transit-account
@@ -1012,10 +1099,31 @@ async function railTransfer(req: Request, env: Env): Promise<Response> {
     if ((await run({ ...common, toAccount: internal.account_number, creditAccountId: internal.account_id, externalRef: null, status: "SETTLED", mode: "INTERNAL_LEDGER" })) === "dup") return dupResponse();
     return json({ transfer_id: transferId, status: "SETTLED", rail: b.rail, mode: "INTERNAL_LEDGER", simulated: false, note: "Recipient is on this ledger; settled as a book transfer.", to_account: internal.account_number, amount_cents: b.amount_cents, currency: from.currency, fintrac_flag: fintrac }, 201);
   }
-  const ref = `eft_${randomHex(6)}`;
   const toAccount = `EFT:${eft.institution}-${eft.transit}-${eft.account}`;
+
+  if (vopayConfigured(env)) {
+    if (from.currency !== "CAD") throw new HttpError(422, "VoPay EFT pays out in CAD only");
+    return liveVopay({
+      toAccount,
+      mode: "LIVE_VOPAY_EFT",
+      recipient: toAccount,
+      send: () =>
+        vopayEftWithdraw(env, {
+          name: b.recipient_name,
+          institution: eft.institution,
+          transit: eft.transit,
+          account: eft.account,
+          amountCents: b.amount_cents,
+          reference: transferId,
+          idempotencyKey: b.idempotency_key,
+          memo: b.memo,
+        }),
+    });
+  }
+
+  const ref = `eft_${randomHex(6)}`;
   if ((await run({ ...common, toAccount, externalRef: ref, status: "SIMULATED", mode: "AEGIS_EFT_BRIDGE" })) === "dup") return dupResponse();
-  return json({ transfer_id: transferId, status: "SIMULATED", rail: b.rail, mode: "AEGIS_EFT_BRIDGE", simulated: true, ref, recipient: toAccount, amount_cents: b.amount_cents, currency: from.currency, fintrac_flag: fintrac, note: "SIMULATED: no external EFT provider is connected, so no funds left this ledger's books." }, 201);
+  return json({ transfer_id: transferId, status: "SIMULATED", rail: b.rail, mode: "AEGIS_EFT_BRIDGE", simulated: true, ref, recipient: toAccount, amount_cents: b.amount_cents, currency: from.currency, fintrac_flag: fintrac, note: "SIMULATED: VoPay is not configured, so no EFT was sent. The ledger was debited for testing." }, 201);
 }
 
 async function listTransfers(env: Env, url: URL): Promise<Response> {
@@ -1070,6 +1178,7 @@ async function health(env: Env): Promise<Response> {
     env.DB.prepare("SELECT 1 AS ok").first(),
   ]);
   const vopay = vopayConfigured(env);
+  const vopayHint = vopayHasKeys(env) && !vopay ? { hint: "VoPay keys are set but VOPAY_API_BASE is missing. Set the host VoPay gave you (or VOPAY_ENV=sandbox for the test server)." } : {};
   return json({
     status: ledger ? "ok" : "degraded",
     service: APP_TITLE,
@@ -1086,8 +1195,10 @@ async function health(env: Env): Promise<Response> {
     },
     rails: {
       card_issuing: env.LITHIC_API_KEY ? { mode: "LIVE_LITHIC_SPONSOR", env: env.LITHIC_ENV ?? "production", simulated: false } : { mode: "AEGIS_PROGRAM_CORE", simulated: true },
-      interac: vopay ? { mode: "LIVE_VOPAY_INTERAC", env: env.VOPAY_ENV ?? "production", simulated: false } : { mode: "AEGIS_INTERAC_BRIDGE", simulated: true },
-      bank_eft: { mode: "AEGIS_EFT_BRIDGE", simulated: true, note: "External EFT is simulated; on-ledger recipients settle as book transfers." },
+      interac: vopay ? { mode: "LIVE_VOPAY_INTERAC", simulated: false } : { mode: "AEGIS_INTERAC_BRIDGE", simulated: true, ...vopayHint },
+      bank_eft: vopay
+        ? { mode: "LIVE_VOPAY_EFT", simulated: false, note: "CAD payouts from your VoPay balance; on-ledger recipients still settle as book transfers." }
+        : { mode: "AEGIS_EFT_BRIDGE", simulated: true, note: "External EFT is simulated; on-ledger recipients settle as book transfers.", ...vopayHint },
       internal_instant: { mode: "INTERNAL_LEDGER", simulated: false },
     },
     totals: counts,
