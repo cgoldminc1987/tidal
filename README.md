@@ -1,4 +1,4 @@
-# Tidal — Aegis Open-Loop Processor Suite (v8.4.0)
+# Tidal — Aegis Open-Loop Processor Suite (v8.5.0)
 
 Accounts, virtual cards, JIT card authorization, Interac / EFT / US ACH / internal rails,
 FINTRAC 24‑hour flags and a CSV ledger, running on **Cloudflare Workers + D1**:
@@ -42,11 +42,12 @@ are written as Worker secrets (a value you pass replaces the stored one; unset v
 | US ACH credit (USD) | `COLUMN_API_KEY` **and** `COLUMN_BANK_ACCOUNT_ID` set | `AEGIS_ACH_BRIDGE`: simulated, no ACH is sent |
 | Interac e-Transfer (send) | `VOPAY_ACCOUNT_ID`, `VOPAY_API_KEY`, `VOPAY_SHARED_SECRET` **and** `VOPAY_API_BASE` set | `AEGIS_INTERAC_BRIDGE`: simulated, no e-Transfer is sent |
 | Bank EFT (CAD payout) | Same four VoPay values | `AEGIS_EFT_BRIDGE`: simulated. Recipients on this ledger always settle as book transfers |
+| Pay2.House transfer (PAY2) | `PAY2_KEY_ID`, `PAY2_API_KEY`, `PAY2_PRIVATE_KEY` **and** `PAY2_ACCOUNT_NUMBER` set | Refused (503). There is no simulated mode for this rail |
 | Internal instant | Always live, as a book transfer on this ledger | — |
 
 ### Adding provider keys: paste them in the console
 
-Unlock the console and open the **Providers** tab. Paste the Column, Lithic or VoPay values and press
+Unlock the console and open the **Providers** tab. Paste the Column, Lithic, VoPay or Pay2.House values and press
 Save; a rail flips to LIVE as soon as its keys are complete. Values are encrypted in D1 (AES-GCM, key
 derived from the vault key), are never shown again (only the last 4 characters), can be cleared at any
 time, and the endpoints are console-session only: an API key cannot read or change them. A Worker
@@ -56,7 +57,7 @@ host under `vopay.com`; use a Worker variable for anything else. Anyone who can 
 can change these, so use a PIN you have not shared.
 
 **Test connection.** Each provider card has a *Test connection* button: one read-only call (Column: read
-the bank account; Lithic: list one card; VoPay: read the balance) that answers CONNECTED, REJECTED,
+the bank account; Lithic: list one card; VoPay: read the balance; Pay2.House: read your sending wallet) that answers CONNECTED, REJECTED,
 PROBLEM or NO ANSWER, says whether the key is sandbox or production, and whether the rail is on. It never
 sends money and never shows a key or balance. **Environment.** Lithic and VoPay each have an Environment
 choice (`production` is the default; `sandbox` uses Lithic's sandbox server / VoPay's test server), so a
@@ -131,6 +132,38 @@ Not reconciled yet: settlement amounts that differ from the hold, refunds / retu
 and incremental-authorization edge cases. `/v1/auth/jit` remains a ledger-side test endpoint and does
 not talk to Lithic.
 
+### Pay2.House (transfers to other Pay2.House accounts)
+
+`PAY2` sends money from your Pay2.House wallet to another **Pay2.House account** (`P2U…`) over the
+documented API (`/api/transfers/create`). Create a key at `pay2.house/keys/prepare`: it gives you a **Key ID**,
+an **API key** and a **private key (PEM)**. In the Providers tab paste those three, plus the
+**Pay2.House account to send from** (`P2U…`), and save. Test connection reads that wallet (never sends money,
+never shows a balance) and tells you CONNECTED / REJECTED / NO ANSWER.
+
+What it does and does not do:
+
+- **Only Pay2.House → Pay2.House.** The recipient must be a `P2U…` account. It does not pay out to a bank,
+  card or crypto address, and it does not collect payments or deposits.
+- **Same currency.** The Tidal account you send from must be in the same currency as the Pay2.House wallet;
+  a mismatch is refused before anything is debited. The wallet balance is checked first too.
+- **No sandbox.** Pay2.House documents none, so the first transfer is real money: send a small one.
+  Amounts are sent as decimals in currency units (12.50), which is how the documentation's examples read.
+- **Money safety.** Funds are reserved first (`PENDING`), then the transfer is created. Confirmed →
+  `SETTLED`; accepted but not yet confirmed → `TRANSMITTED`; refused (a documented error code) →
+  `FAILED` and credited back; a timeout or unreadable reply → stays `PENDING`, funds held, API answers **202**.
+  Pay2.House has no idempotency field, so Tidal never resends, and puts the transfer ID in the transfer
+  comment so it can find it again.
+- **Check pending transfers** (Providers tab, or `POST /v1/admin/pay2/reconcile`) follows every open
+  Pay2.House transfer: confirmed ones settle, failed ones are credited back, and ones whose reply was lost
+  are matched to Pay2.House's history by the transfer ID. A transfer it cannot find is listed as
+  *unresolved* and is **never reversed automatically**; you decide (check the Pay2.House statement)
+  and use "It went through" / "It did not: give the money back" (`POST /v1/admin/transfers/resolve`,
+  console session only, needs a written reason).
+- If Test connection says REJECTED with a firewall hint, Pay2.House's own protection is blocking
+  Cloudflare Workers; ask Pay2.House support to allow it.
+
+Not built: Pay2.House payment links / deposits, their `Pay2-House-Signature` webhook, and card issuing.
+
 ### Getting VoPay
 
 VoPay issues an **Account ID, API key, shared secret and API host** after it approves your
@@ -163,7 +196,7 @@ For Interac, funds are reserved first (status `PENDING`) and then either marked
 ### Funding is locked while a live rail is on
 
 Ledger balances are book entries. To stop a balance that was never deposited from spending real money,
-Tidal treats a rail as "live money" when Column ACH, VoPay, or Lithic purchase decisioning (API key + ASA
+Tidal treats a rail as "live money" when Column ACH, VoPay, Pay2.House, or Lithic purchase decisioning (API key + ASA
 secret) is configured. While that is true:
 
 - `POST /v1/accounts` refuses `initial_deposit_cents > 0` (422, `funding_locked`); omit it and the
@@ -193,8 +226,10 @@ All `/v1` endpoints need the `X-API-Key` header (or the console's PIN session).
 | POST/GET | `/v1/cards` | `account_id`, `cardholder_name`, `pin`, `bin_prefix?`, `spend_limit_cents?` · `?account_id=` |
 | POST | `/v1/cards/status` | `card_id`, `status` ACTIVE\|FROZEN |
 | POST | `/v1/auth/jit` | `idempotency_key`, `pan`, `exp_month`, `exp_year`, `cvc`, `pin?`, `amount_cents`, `merchant_name?` |
-| POST | `/v1/transfers` | `idempotency_key`, `from_account_number`, `rail` INTERNAL_INSTANT\|INTERAC_ETRANSFER\|BANK_EFT\|ACH_US, `recipient`, `amount_cents`, `recipient_name?`, `security_question?`, `security_answer?`, `account_type?` checking\|savings, `entry_class_code?` PPD\|CCD, `memo?` |
+| POST | `/v1/transfers` | `idempotency_key`, `from_account_number`, `rail` INTERNAL_INSTANT\|INTERAC_ETRANSFER\|BANK_EFT\|ACH_US\|PAY2, `recipient`, `amount_cents`, `recipient_name?`, `security_question?`, `security_answer?`, `account_type?` checking\|savings, `entry_class_code?` PPD\|CCD, `memo?` |
 | GET/POST | `/v1/admin/providers` · `/v1/admin/providers/clear` | Console session only: list credential sources, save `{values: {NAME: value}}`, clear `{names: []}`. Values are never returned |
+| POST | `/v1/admin/pay2/reconcile` | Follow open Pay2.House transfers (settle / credit back / adopt); never reverses a transfer it cannot find |
+| POST | `/v1/admin/transfers/resolve` | Console session only: `transfer_id`, `outcome` SETTLED\|FAILED, `reason` (for a stuck live-rail transfer) |
 | POST | `/v1/admin/accounts/fund` | Console session only: `account_number`, `amount_cents`, `reason`, `idempotency_key?` |
 | POST | `/webhooks/column` · `/webhooks/lithic/asa` · `/webhooks/lithic/events` | Provider-signed (no API key); disabled until the matching secret is set |
 | GET | `/v1/transfers` | `?account_number=&limit=` |
@@ -222,7 +257,8 @@ npx wrangler d1 migrations apply DB --local
 npx wrangler dev                      # http://127.0.0.1:8787
 TIDAL_URL=http://127.0.0.1:8787 TIDAL_API_KEY=... npm run smoke   # 30 end-to-end checks
 # Provider rails against local mocks (the header of each file lists the .dev.vars it needs):
-TIDAL_URL=http://127.0.0.1:8787 TIDAL_API_KEY=... npm run test:vopay   # 15 checks
-TIDAL_URL=... TIDAL_API_KEY=... COLUMN_WEBHOOK_SECRET=... ASA_SECRET=... EVENTS_SECRET=... PIN=... npm run test:column-lithic   # 60 checks (accounts are funded through the console)
-TIDAL_URL=... TIDAL_API_KEY=... PIN=... npm run test:providers   # 35 checks (console-stored credentials + funding lock)
+TIDAL_URL=http://127.0.0.1:8787 TIDAL_API_KEY=... npm run test:vopay   # 19 checks
+TIDAL_URL=... TIDAL_API_KEY=... COLUMN_WEBHOOK_SECRET=... ASA_SECRET=... EVENTS_SECRET=... PIN=... npm run test:column-lithic   # 63 checks (accounts are funded through the console)
+TIDAL_URL=... TIDAL_API_KEY=... PIN=... npm run test:providers   # 48 checks (console-stored credentials + funding lock)
+TIDAL_URL=... TIDAL_API_KEY=... PIN=... npm run test:pay2   # 56 checks (mock Pay2.House; .dev.vars needs PAY2_API_BASE=http://127.0.0.1:8803)
 ```

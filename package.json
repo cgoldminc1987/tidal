@@ -1,6 +1,6 @@
 {
   "name": "tidal",
-  "version": "8.2.0",
+  "version": "8.5.0",
   "private": true,
   "description": "Tidal \u2014 Aegis Open-Loop Processor Suite on Cloudflare Workers + D1 (accounts, virtual cards, JIT auth, Interac/EFT/internal rails, FINTRAC flags, CSV ledger).",
   "scripts": {
@@ -12,7 +12,8 @@
     "smoke": "node test/smoke.mjs",
     "test:vopay": "node test/vopay.mjs",
     "test:column-lithic": "node test/column-lithic.mjs",
-    "test:providers": "node test/providers.mjs"
+    "test:providers": "node test/providers.mjs",
+    "test:pay2": "node test/pay2.mjs"
   },
   "cloudflare": {
     "bindings": {

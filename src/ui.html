@@ -16,7 +16,7 @@
   * { box-sizing: border-box; }
   html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
   body { min-height: 100vh; background: radial-gradient(1200px 600px at 80% -10%, #12395a55, transparent), radial-gradient(900px 500px at -10% 110%, #0c4a5a44, transparent), var(--bg); }
-  button, input, select { font: inherit; color: inherit; }
+  button, input, select, textarea { font: inherit; color: inherit; }
   .mono { font-family: var(--mono); }
   .muted { color: var(--muted); } .dim { color: var(--dim); }
   .hidden { display: none !important; }
@@ -58,8 +58,9 @@
   .panel h2 { font-size: 14px; margin: 0 0 12px; letter-spacing: .2px; }
   .panel h2 .muted { font-weight: 400; }
   label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
-  input, select { width: 100%; background: var(--bg2); border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px; outline: none; }
-  input:focus, select:focus { border-color: var(--accent2); }
+  input, select, textarea { width: 100%; background: var(--bg2); border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px; outline: none; }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent2); }
+  textarea { resize: vertical; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
   .row { display: grid; gap: 10px; grid-template-columns: 1fr 1fr; }
   .row3 { display: grid; gap: 10px; grid-template-columns: 1fr 1fr 1fr; }
   .btn { display: inline-flex; align-items: center; gap: 6px; padding: 9px 14px; border-radius: 9px; border: 1px solid transparent; cursor: pointer; background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #04121c; font-weight: 600; }
@@ -264,6 +265,7 @@
               <option value="INTERAC_ETRANSFER">INTERAC_ETRANSFER — email (CAD)</option>
               <option value="BANK_EFT">BANK_EFT — institution-transit-account</option>
               <option value="ACH_US">ACH_US — ABA routing-account (USD)</option>
+              <option value="PAY2">PAY2 — Pay2.House account (P2U…)</option>
             </select>
             <label id="recipLabel">Recipient account number</label><input name="recipient" required class="mono">
             <div class="row">
@@ -432,8 +434,8 @@
     if (!r) return;
     $("#ver").textContent = "v" + r.version;
     const rails = r.rails;
-    const label = { card_issuing: "Cards", interac: "Interac", bank_eft: "EFT", ach_us: "ACH (US)", internal_instant: "Internal" };
-    $("#railChips").innerHTML = Object.entries(rails).map(([k, v]) => `<span class="chip ${v.simulated ? "c-sim" : "c-good"}" title="${esc(v.mode)}">${label[k]} · ${v.simulated ? "SIMULATED" : "LIVE"}</span>`).join("");
+    const label = { card_issuing: "Cards", interac: "Interac", bank_eft: "EFT", ach_us: "ACH (US)", pay2: "Pay2", internal_instant: "Internal" };
+    $("#railChips").innerHTML = Object.entries(rails).map(([k, v]) => { const off = v.available === false; return `<span class="chip ${off ? "c-mute" : v.simulated ? "c-sim" : "c-good"}" title="${esc(v.hint || v.mode)}">${label[k] || esc(k)} · ${off ? "OFF" : v.simulated ? "SIMULATED" : "LIVE"}</span>`; }).join("");
     $("#railsTable").innerHTML = table(
       [{ h: "Rail", f: (x) => esc(label[x[0]]) }, { h: "Mode", f: (x) => modeChip(x[1].mode) }, { h: "State", f: (x) => x[1].simulated ? `<span class="chip c-sim">SIMULATED</span>` : `<span class="chip c-good">LIVE</span>` }],
       Object.entries(rails),
@@ -620,7 +622,7 @@
     });
   });
 
-  const railHints = { INTERNAL_INSTANT: "Recipient account number", INTERAC_ETRANSFER: "Recipient email", BANK_EFT: "Recipient institution-transit-account (e.g. 999-00012-1234567)", ACH_US: "Recipient ABA routing-account (e.g. 021000021-123456789)" };
+  const railHints = { INTERNAL_INSTANT: "Recipient account number", INTERAC_ETRANSFER: "Recipient email", BANK_EFT: "Recipient institution-transit-account (e.g. 999-00012-1234567)", ACH_US: "Recipient ABA routing-account (e.g. 021000021-123456789)", PAY2: "Recipient Pay2.House account (e.g. P2U49984694)" };
   $("#railSel").addEventListener("change", (e) => {
     $("#recipLabel").textContent = railHints[e.target.value];
     $("#interacFields").classList.toggle("hidden", e.target.value !== "INTERAC_ETRANSFER");
@@ -677,6 +679,7 @@
   const PROV = {
     column: { title: "Column — US ACH (USD)", help: "Use a <b>test_</b> key first: a <b>live_</b> key makes ACH real immediately. Add a webhook endpoint in Column pointing at the URL below and paste its signing secret.", hooks: [["Webhook URL", "/webhooks/column"]] },
     lithic: { title: "Lithic — cards", help: "The API key issues and freezes cards. The ASA secret lets this ledger approve or decline each purchase — <b>enrolling Tidal as the ASA endpoint replaces any existing one on that Lithic program</b>, so use a dedicated program or sandbox. A free <b>sandbox</b> key works end to end: pick sandbox below, save, then Test connection.", hooks: [["ASA endpoint", "/webhooks/lithic/asa"], ["Events webhook", "/webhooks/lithic/events"]] },
+    pay2: { title: "Pay2.House — transfers to Pay2.House accounts", help: "Create a key at <b>pay2.house/keys/prepare</b>: it gives you a Key ID, an API key and a private key file (PEM). Transfers go to another <b>Pay2.House account (P2U…)</b> in the same currency as the account you send from. Pay2.House documents no sandbox, so Test connection only reads your account — and a transfer moves real money.", hooks: [] },
     vopay: { title: "VoPay — Interac & CAD EFT", help: "VoPay issues all four values after it approves your account. The host must be the https://….vopay.com host it gave you. To rehearse first, pick <b>sandbox</b> below and leave the host blank.", hooks: [] },
   };
   const srcChip = (f) => f.source === "worker" ? `<span class="chip c-info" title="Set as a Worker secret/variable">WORKER SECRET</span>` + (f.console_value_shadowed ? ` <span class="chip c-warn" title="A console value is stored but ignored while the Worker secret exists">console value ignored</span>` : "")
@@ -690,12 +693,14 @@
         ${p.hooks.map(([l, path]) => `<div class="note">${esc(l)}: <span class="mono copy" data-copy="${esc(location.origin + path)}">${esc(location.origin + path)}</span></div>`).join("")}
         <form data-prov="${id}" autocomplete="off">
           ${fields.map((f) => `<label>${esc(f.label)} <span class="dim mono">${esc(f.name)}</span> ${srcChip(f)}${f.source === "console" ? ` <a href="#" class="provClear" data-name="${esc(f.name)}" style="font-size:11px">clear</a>` : ""}</label>
-            ${f.choices ? `<select name="${esc(f.name)}"><option value="">${f.source ? "keep current" : "production (default)"}</option>${f.choices.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("")}</select>`
+            ${f.multiline ? `<textarea name="${esc(f.name)}" rows="4" autocomplete="off" spellcheck="false" placeholder="${f.source ? "paste to replace" : "paste the whole file here, including the BEGIN and END lines"}"></textarea>` : f.choices ? `<select name="${esc(f.name)}"><option value="">${f.source ? "keep current" : "production (default)"}</option>${f.choices.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("")}</select>`
               : `<input name="${esc(f.name)}" type="${f.secret ? "password" : "text"}" autocomplete="off" spellcheck="false" placeholder="${f.source ? "paste to replace" : "paste here"}">`}`).join("")}
           <button class="btn full" style="margin-top:12px">Save ${esc(p.title.split(" — ")[0])}</button>
         </form>
         <button type="button" class="btn ghost full provTest" data-prov="${id}" style="margin-top:8px">Test connection</button>
-        <div class="provTestOut" style="margin-top:8px"></div><div class="provOut"></div></div>`;
+        <div class="provTestOut" style="margin-top:8px"></div>
+        ${id === "pay2" ? `<button type="button" class="btn ghost full pay2Check" style="margin-top:8px">Check pending transfers</button><div class="pay2Out" style="margin-top:8px"></div>` : ""}
+        <div class="provOut"></div></div>`;
     }).join("");
   }
   $("#provCards").addEventListener("submit", async (e) => {
@@ -729,6 +734,31 @@
       out.innerHTML = `<div class="note"><span class="chip ${connChip[x.state] || "c-mute"}">${connLabel[x.state] || esc(x.state)}</span>${x.environment ? ` <span class="chip c-info">${esc(x.environment.toUpperCase())}</span>` : ""}${x.live_rail ? ` <span class="chip c-good">RAIL ON</span>` : ""}<div style="margin-top:6px">${esc(x.detail)}</div></div>`;
     } catch (err) { if (err.message !== "locked") out.innerHTML = `<div class="note">${esc(err.message)}</div>`; }
     finally { t.disabled = false; }
+  });
+  async function pay2Reconcile(out) {
+    out.innerHTML = `<span class="dim">Asking Pay2.House…</span>`;
+    const r = await api("/v1/admin/pay2/reconcile", { method: "POST", body: "{}" });
+    if (!r.ok) { out.innerHTML = `<div class="note">${esc(errText(r.body))}</div>`; return; }
+    const x = r.body;
+    out.innerHTML = `<div class="note">Checked ${x.checked}: ${x.settled} settled, ${x.released} failed and credited back, ${x.adopted} found after a lost reply, ${x.still_processing} still processing.${x.stopped ? ` Stopped early: ${esc(x.stopped)}.` : ""}</div>` +
+      x.unresolved.map((u) => `<div class="note"><span class="mono">${esc(u.transfer_id)}</span> · ${money(u.amount_cents, u.currency)}<div class="dim" style="margin:4px 0">${esc(u.reason)}</div>
+        <button type="button" class="btn ghost sm resolveBtn" data-id="${esc(u.transfer_id)}" data-outcome="SETTLED">It went through</button>
+        <button type="button" class="btn ghost sm resolveBtn" data-id="${esc(u.transfer_id)}" data-outcome="FAILED">It did not: give the money back</button></div>`).join("");
+  }
+  $("#provCards").addEventListener("click", async (e) => {
+    const c = e.target.closest(".pay2Check"), rb = e.target.closest(".resolveBtn");
+    if (!c && !rb) return;
+    const out = $(".pay2Out", (c || rb).closest(".panel"));
+    try {
+      if (c) { c.disabled = true; try { await pay2Reconcile(out); } finally { c.disabled = false; } return; }
+      const failed = rb.dataset.outcome === "FAILED";
+      const why = prompt(failed ? "What did you check in Pay2.House to confirm it did NOT happen? The money will be credited back to the account." : "What did you check in Pay2.House to confirm it went through?");
+      if (!why || why.trim().length < 3) return;
+      rb.disabled = true;
+      const r = await api("/v1/admin/transfers/resolve", { method: "POST", body: JSON.stringify({ transfer_id: rb.dataset.id, outcome: rb.dataset.outcome, reason: why.trim() }) });
+      toast(r.ok ? (r.body.already_resolved ? "Already resolved" : failed ? "Credited back" : "Marked settled") : "Could not resolve");
+      await pay2Reconcile(out);
+    } catch (err) { if (err.message !== "locked") out.innerHTML = `<div class="note">${esc(err.message)}</div>`; }
   });
   $("#provCards").addEventListener("click", async (e) => {
     const a = e.target.closest(".provClear"); if (!a) return;

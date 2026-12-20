@@ -1,5 +1,5 @@
 /**
- * Tidal — Aegis Open-Loop Processor Suite v8.4.0 on Cloudflare Workers + D1.
+ * Tidal — Aegis Open-Loop Processor Suite v8.5.0 on Cloudflare Workers + D1.
  *
  * Port of the FastAPI app.py from the Aegis install script. Same models,
  * same field rules, same ledger semantics; SQLite → D1, httpx → fetch.
@@ -38,10 +38,15 @@ export interface Env {
   COLUMN_BANK_ACCOUNT_ID?: string;
   COLUMN_API_BASE?: string;
   COLUMN_WEBHOOK_SECRET?: string;
+  PAY2_KEY_ID?: string;
+  PAY2_API_KEY?: string;
+  PAY2_PRIVATE_KEY?: string;
+  PAY2_ACCOUNT_NUMBER?: string;
+  PAY2_API_BASE?: string;
 }
 
 const APP_TITLE = "Aegis Open-Loop Processor Suite";
-const APP_VERSION = "8.4.0";
+const APP_VERSION = "8.5.0";
 const FINTRAC_THRESHOLD_CENTS = 1_000_000; // $10,000 in 24h
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const UNLOCK_MAX_FAILURES = 5;
@@ -340,7 +345,7 @@ const schemas = {
   railTransfer: {
     idempotency_key: { kind: "str", required: true, minLen: 1, maxLen: 128 },
     from_account_number: { kind: "str", required: true, pattern: /^\d{7,12}$/ },
-    rail: { kind: "str", required: true, pattern: /^(INTERAC_ETRANSFER|BANK_EFT|ACH_US|INTERNAL_INSTANT)$/ },
+    rail: { kind: "str", required: true, pattern: /^(INTERAC_ETRANSFER|BANK_EFT|ACH_US|PAY2|INTERNAL_INSTANT)$/ },
     recipient: { kind: "str", required: true, minLen: 3, maxLen: 254 },
     recipient_name: { kind: "str", default: "Beneficiary", maxLen: 120 },
     // VoPay limits: Question ≤ 40, Answer ≤ 64, no commas or ampersands.
@@ -761,11 +766,257 @@ function columnConfigured(env: Env): boolean {
  * real funds, so opening balances are refused and balances come only from the console's Fund account action.
  */
 function liveMoneyActive(env: Env): boolean {
-  return columnConfigured(env) || vopayConfigured(env) || Boolean(env.LITHIC_API_KEY?.trim() && env.LITHIC_ASA_SECRET?.trim());
+  return columnConfigured(env) || vopayConfigured(env) || pay2Configured(env) || Boolean(env.LITHIC_API_KEY?.trim() && env.LITHIC_ASA_SECRET?.trim());
 }
 
 function columnEnvName(env: Env): "sandbox" | "production" {
   return env.COLUMN_API_KEY?.trim().startsWith("test_") ? "sandbox" : "production";
+}
+
+// ───────────────────────────── Pay2.House ─────────────────────────────
+//
+// Every Pay2.House call is a form-encoded POST of `sign_token` and `api_key`. sign_token is an RS256 JWT:
+// header {typ, alg}, payload {iss: <key id>, iat, data: <the call's parameters>}, signed with the private key
+// issued with the API key. Transfers go from one of your Pay2.House accounts to another one (P2U…); the
+// transfer call has no idempotency field, so this adapter never resends: it writes the ledger's transfer id in
+// the comment and later finds a transfer whose outcome it could not see by searching the history for that id.
+
+const PAY2_ACCOUNT_RE = /^P2U\d{4,14}$/;
+
+function pay2Base(env: Env): string {
+  return (env.PAY2_API_BASE?.trim() || "https://pay2.house").replace(/\/+$/, "");
+}
+
+function pay2HasKeys(env: Env): boolean {
+  return Boolean(env.PAY2_KEY_ID?.trim() && env.PAY2_API_KEY?.trim() && env.PAY2_PRIVATE_KEY?.trim());
+}
+
+/** Live only when the three credentials AND the Pay2.House account to send from are set. */
+function pay2Configured(env: Env): boolean {
+  return pay2HasKeys(env) && PAY2_ACCOUNT_RE.test(env.PAY2_ACCOUNT_NUMBER?.trim().toUpperCase() ?? "");
+}
+
+function derLength(n: number): number[] {
+  if (n < 128) return [n];
+  const bytes: number[] = [];
+  for (let v = n; v > 0; v = Math.floor(v / 256)) bytes.unshift(v & 255);
+  return [0x80 | bytes.length, ...bytes];
+}
+
+/** WebCrypto only imports PKCS#8; wrap a classic "BEGIN RSA PRIVATE KEY" (PKCS#1) body into one. */
+function pkcs1ToPkcs8(pkcs1: Uint8Array): Uint8Array<ArrayBuffer> {
+  const version = [0x02, 0x01, 0x00];
+  const rsaAlgorithm = [0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00];
+  const octetHead = [0x04, ...derLength(pkcs1.length)];
+  const head = [0x30, ...derLength(version.length + rsaAlgorithm.length + octetHead.length + pkcs1.length), ...version, ...rsaAlgorithm, ...octetHead];
+  const out = new Uint8Array(head.length + pkcs1.length);
+  out.set(head, 0);
+  out.set(pkcs1, head.length);
+  return out;
+}
+
+let pay2KeyCache: { pem: string; key: CryptoKey } | null = null;
+
+async function pay2SigningKey(env: Env): Promise<CryptoKey> {
+  const pem = (env.PAY2_PRIVATE_KEY ?? "").trim().replace(/\\n/g, "\n");
+  if (pay2KeyCache?.pem === pem) return pay2KeyCache.key;
+  if (/ENCRYPTED/.test(pem)) throw new HttpError(422, "The Pay2.House private key is passphrase-protected. Paste an unencrypted PEM.");
+  const m = pem.match(/-----BEGIN (RSA )?PRIVATE KEY-----([\s\S]+?)-----END (RSA )?PRIVATE KEY-----/);
+  if (!m) throw new HttpError(422, "PAY2_PRIVATE_KEY is not a PEM private key (-----BEGIN PRIVATE KEY----- or -----BEGIN RSA PRIVATE KEY-----)");
+  try {
+    let der = Uint8Array.from(atob(m[2].replace(/\s+/g, "")), (c) => c.charCodeAt(0));
+    if (m[1]) der = pkcs1ToPkcs8(der);
+    const key = await crypto.subtle.importKey("pkcs8", der, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
+    pay2KeyCache = { pem, key };
+    return key;
+  } catch {
+    throw new HttpError(422, "The Pay2.House private key could not be read. Paste the whole PEM exactly as downloaded (RSA, unencrypted).");
+  }
+}
+
+async function pay2Token(env: Env, data: Record<string, unknown>): Promise<string> {
+  const key = await pay2SigningKey(env);
+  const head = b64url(enc.encode(JSON.stringify({ typ: "JWT", alg: "RS256" })));
+  const body = b64url(enc.encode(JSON.stringify({ iss: env.PAY2_KEY_ID!.trim(), iat: Math.floor(Date.now() / 1000), data })));
+  const sig = new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, enc.encode(`${head}.${body}`)));
+  return `${head}.${body}.${b64url(sig)}`;
+}
+
+const PAY2_AUTH_CODES = new Set(["INVALID_TOKEN", "INVALID_API_KEY", "API_KEY_NOT_FOUND", "INACTIVE_API_KEY", "SIGNATURE_DECODING_FAILED", "INVALID_SIGNATURE_DATA", "EXPIRED_SIGNATURE", "MISMATCHED_SIGNATURE_ISSUER", "SIGNATURE_VERIFICATION_FAILED"]);
+/** Codes Pay2.House documents as "this was not done". Anything else on a failed reply is treated as unknown. */
+const PAY2_REFUSED = new Set([
+  ...PAY2_AUTH_CODES,
+  "INSUFFICIENT_SENDER_BALANCE", "AMOUNT_EXCEEDS_SENDER_BALANCE", "INSUFFICIENT_BALANCE", "INVALID_AMOUNT", "INVALID_COMMENT", "INVALID_ACCOUNT_NUMBER",
+  "ACCOUNT_NOT_FOUND", "ACCOUNT_DELETED", "SENDER_ACCOUNT_DELETED", "RECIPIENT_ACCOUNT_DELETED", "TRANSACTION_NOT_PROCESSED", "VERIFICATION_REQUIRED",
+  "INVALID_TRANSACTION_NUMBER", "TRANSACTION_NOT_FOUND", "INVALID_DATE_RANGE",
+]);
+
+class Pay2Refused extends HttpError {
+  constructor(public providerCode: string | null, public httpStatus: number, message: string) {
+    super(502, { message: `Pay2.House refused the request: ${message}`, provider_code: providerCode, provider_status: httpStatus });
+  }
+}
+
+async function pay2Call(env: Env, path: string, data: Record<string, unknown>): Promise<{ status: number; data: any; text: string }> {
+  const token = await pay2Token(env, data);
+  let r: Response;
+  try {
+    r = await fetch(`${pay2Base(env)}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json", "User-Agent": "Tidal-Pay2-Client/1.0" },
+      body: new URLSearchParams({ sign_token: token, api_key: env.PAY2_API_KEY!.trim() }).toString(),
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (e) {
+    throw new ProviderUncertain(`Pay2.House did not answer (${e instanceof Error ? e.name : "network error"})`);
+  }
+  const text = await r.text();
+  let d: any = null;
+  try {
+    d = JSON.parse(text);
+  } catch {
+    /* non-JSON (for example a firewall page) */
+  }
+  return { status: r.status, data: d, text };
+}
+
+/** Success → the reply. A documented refusal → Pay2Refused. Anything we cannot read → ProviderUncertain (never a guess). */
+function pay2Check(res: { status: number; data: any; text: string }, what: string): any {
+  const d = res.data;
+  if (res.status === 408 || res.status >= 500) throw new ProviderUncertain(`Pay2.House returned HTTP ${res.status} for ${what}`);
+  if (res.status === 200 && d && d.status === "success") return d;
+  const code = d && typeof d.code === "string" ? d.code : null;
+  const msg = d && typeof d.msg === "string" ? d.msg.slice(0, 200) : "";
+  if (res.status === 401 || res.status === 403 || res.status === 429) {
+    throw new Pay2Refused(code, res.status, res.status === 429 ? "rate limited, nothing was sent" : "access was denied before the request was processed (check the key, or whether Pay2.House's firewall is blocking this server)");
+  }
+  if (code && PAY2_REFUSED.has(code)) throw new Pay2Refused(code, res.status, msg || code);
+  if (res.status >= 400) throw new Pay2Refused(code, res.status, msg || `HTTP ${res.status}`);
+  throw new ProviderUncertain(`Pay2.House gave an unreadable or unrecognised answer to ${what}${code ? ` (${code})` : ""}`);
+}
+
+async function pay2Wallet(env: Env): Promise<{ currency: string | null; balance: number | null; deleted: boolean }> {
+  const d = pay2Check(await pay2Call(env, "/api/wallets/details", { account_number: env.PAY2_ACCOUNT_NUMBER!.trim().toUpperCase() }), "the account lookup");
+  const w = d.wallet && typeof d.wallet === "object" ? d.wallet : d;
+  const bal = Number(w.balance);
+  return {
+    currency: typeof w.currency_code === "string" ? w.currency_code.toUpperCase() : null,
+    balance: w.balance !== undefined && w.balance !== null && w.balance !== "" && Number.isFinite(bal) ? bal : null,
+    deleted: Number(w.delete_flag) === 1,
+  };
+}
+
+async function pay2TransferStatus(env: Env, ref: string): Promise<{ state: "confirmed" | "in_processing" | "error" | "unknown"; error: string | null }> {
+  const d = pay2Check(await pay2Call(env, "/api/transfers/details", { transaction_number: ref }), "the transfer lookup");
+  const st = d.transaction_status;
+  return { state: st === "confirmed" || st === "in_processing" || st === "error" ? st : "unknown", error: typeof d.error_message === "string" && d.error_message ? d.error_message.slice(0, 200) : null };
+}
+
+async function pay2Send(env: Env, o: { recipient: string; amountCents: number; comment: string }): Promise<{ ref: string; status: string; final?: "SETTLED" }> {
+  const d = pay2Check(
+    await pay2Call(env, "/api/transfers/create", {
+      sender_account: env.PAY2_ACCOUNT_NUMBER!.trim().toUpperCase(),
+      recipient_account: o.recipient,
+      amount: Number((o.amountCents / 100).toFixed(2)),
+      comment: o.comment,
+    }),
+    "the transfer",
+  );
+  const ref = typeof d.transaction_number === "string" && d.transaction_number ? d.transaction_number : null;
+  if (!ref) throw new ProviderUncertain("Pay2.House reported success but returned no transaction number");
+  // One best-effort look at where it stands; the transfer is already accepted, so a failed lookup changes nothing.
+  try {
+    const st = await pay2TransferStatus(env, ref);
+    if (st.state === "confirmed") return { ref, status: "confirmed", final: "SETTLED" };
+    if (st.state === "error") throw new Pay2Refused(null, 200, `Pay2.House accepted the transfer and then failed it${st.error ? `: ${st.error}` : ""}`);
+    return { ref, status: st.state };
+  } catch (e) {
+    if (e instanceof Pay2Refused && e.providerCode === null && /then failed it/.test(String((e.detail as any)?.message))) throw e;
+    return { ref, status: "accepted" };
+  }
+}
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
+const pay2Date = (d: Date) => `${pad2(d.getUTCDate())}.${pad2(d.getUTCMonth() + 1)}.${d.getUTCFullYear()}`;
+
+/** Recent transfers out of our account, newest window first (3 pages of 100 at most). */
+async function pay2History(env: Env, sinceIso: string): Promise<any[]> {
+  const from = new Date(Math.max(Date.parse(sinceIso) - 86_400_000, Date.now() - 31 * 86_400_000));
+  const to = new Date(Date.now() + 86_400_000);
+  const out: any[] = [];
+  for (let page = 1; page <= 3; page++) {
+    const d = pay2Check(await pay2Call(env, "/api/transfers", { per_page: 100, page, date_range: `${pay2Date(from)} - ${pay2Date(to)}` }), "the transfer history");
+    const rows: any[] = Array.isArray(d.transactions) ? d.transactions : [];
+    out.push(...rows);
+    if (rows.length < 100) break;
+  }
+  return out;
+}
+
+/**
+ * Check every Pay2.House transfer that is not final. Accepted ones are followed to confirmed / error. Ones whose
+ * answer we never saw (PENDING, no reference) are looked up in the history by the transfer id we put in the comment.
+ * A transfer that cannot be found is NEVER reversed here: it stays held for the operator to verify and resolve.
+ */
+async function reconcilePay2(env: Env): Promise<Response> {
+  if (!pay2Configured(env)) throw new HttpError(503, "Pay2.House is not switched on");
+  const { results } = await env.DB.prepare(
+    "SELECT transfer_id, from_account, to_account, amount_cents, currency, status, external_ref, created_at FROM ledger_transfers WHERE mode = 'LIVE_PAY2' AND status IN ('PENDING','TRANSMITTED') ORDER BY created_at LIMIT 25",
+  ).all<Record<string, any>>();
+  const out = { checked: results.length, settled: 0, released: 0, adopted: 0, still_processing: 0, unresolved: [] as Record<string, unknown>[], stopped: null as string | null };
+  let history: any[] | null = null;
+  const sender = env.PAY2_ACCOUNT_NUMBER!.trim().toUpperCase();
+  for (const t of results) {
+    try {
+      let ref: string | null = t.external_ref ?? null;
+      if (!ref) {
+        history ??= await pay2History(env, results[0].created_at);
+        const want = String(t.to_account).replace(/^PAY2:/, "");
+        const hit = history.find(
+          (h) => typeof h.comment === "string" && h.comment.includes(t.transfer_id) && String(h.recipient_account ?? "").toUpperCase() === want && (!h.sender_account || String(h.sender_account).toUpperCase() === sender) && typeof h.transaction_number === "string",
+        );
+        if (!hit) {
+          out.unresolved.push({ transfer_id: t.transfer_id, amount_cents: t.amount_cents, currency: t.currency, created_at: t.created_at, reason: "Not found in the Pay2.House history. Verify it in the Pay2.House dashboard, then resolve it here." });
+          continue;
+        }
+        ref = hit.transaction_number as string;
+        await env.DB.prepare("UPDATE ledger_transfers SET external_ref = ?1, status = 'TRANSMITTED' WHERE transfer_id = ?2 AND external_ref IS NULL AND status = 'PENDING'").bind(ref, t.transfer_id).run();
+        out.adopted++;
+      }
+      const st = await pay2TransferStatus(env, ref);
+      if (st.state === "confirmed") {
+        const r = await env.DB.prepare("UPDATE ledger_transfers SET status = 'SETTLED' WHERE transfer_id = ?1 AND status IN ('PENDING','TRANSMITTED')").bind(t.transfer_id).run();
+        if ((r.meta.changes ?? 0) > 0) out.settled++;
+      } else if (st.state === "error") {
+        if (await releaseTransfer(env, t as any, ["PENDING", "TRANSMITTED"], "FAILED")) out.released++;
+      } else out.still_processing++;
+    } catch (e) {
+      if (e instanceof ProviderUncertain) {
+        out.stopped = e.message;
+        break;
+      }
+      if (e instanceof HttpError) out.unresolved.push({ transfer_id: t.transfer_id, amount_cents: t.amount_cents, currency: t.currency, created_at: t.created_at, reason: typeof (e.detail as any)?.message === "string" ? (e.detail as any).message : e.message });
+      else throw e;
+    }
+  }
+  return json(out);
+}
+
+/** Console-only. The operator checked the provider's own dashboard and records what really happened. */
+async function resolveTransfer(req: Request, env: Env): Promise<Response> {
+  const b = (await readJson(req)) as any;
+  if (typeof b?.transfer_id !== "string" || !["SETTLED", "FAILED"].includes(b?.outcome) || typeof b?.reason !== "string" || b.reason.trim().length < 3) {
+    throw new HttpError(422, "Body must be { transfer_id, outcome: SETTLED | FAILED, reason (what you verified, at least 3 characters) }");
+  }
+  const t = await env.DB.prepare("SELECT transfer_id, from_account, amount_cents, status, mode, memo FROM ledger_transfers WHERE transfer_id = ?1").bind(b.transfer_id).first<Record<string, any>>();
+  if (!t) throw new HttpError(404, "Transfer not found");
+  if (!String(t.mode).startsWith("LIVE_") || !["PENDING", "TRANSMITTED"].includes(t.status)) throw new HttpError(409, `Only a live-rail transfer that is PENDING or TRANSMITTED can be resolved (this one is ${t.mode} / ${t.status})`);
+  const note = ` [resolved ${b.outcome} by operator: ${b.reason.trim().slice(0, 120)}]`;
+  let changed: boolean;
+  if (b.outcome === "FAILED") changed = await releaseTransfer(env, t as any, ["PENDING", "TRANSMITTED"], "FAILED");
+  else changed = ((await env.DB.prepare("UPDATE ledger_transfers SET status = 'SETTLED' WHERE transfer_id = ?1 AND status IN ('PENDING','TRANSMITTED')").bind(t.transfer_id).run()).meta.changes ?? 0) > 0;
+  if (changed) await env.DB.prepare("UPDATE ledger_transfers SET memo = substr(coalesce(memo, '') || ?1, 1, 300) WHERE transfer_id = ?2").bind(note, t.transfer_id).run();
+  return json({ transfer_id: t.transfer_id, status: changed ? b.outcome : t.status, credited_back: changed && b.outcome === "FAILED", already_resolved: !changed });
 }
 
 /** ABA routing-number checksum (3-7-1 weights). */
@@ -1207,12 +1458,13 @@ async function railTransfer(req: Request, env: Env): Promise<Response> {
    *  • explicit refusal   → FAILED and the debit is reversed
    *  • outcome unknown    → stays PENDING and funds stay held (never reversed on a guess)
    */
-  const liveRail = async (o: { provider: "VoPay" | "Column"; toAccount: string; mode: string; recipient: string; send: () => Promise<{ ref: string; status: string }> }) => {
+  const liveRail = async (o: { provider: "VoPay" | "Column" | "Pay2.House"; toAccount: string; mode: string; recipient: string; send: () => Promise<{ ref: string; status: string; final?: "SETTLED" }> }) => {
     if ((await run({ ...common, toAccount: o.toAccount, externalRef: null, status: "PENDING", mode: o.mode })) === "dup") return dupResponse();
     try {
       const res = await o.send();
-      await env.DB.prepare("UPDATE ledger_transfers SET status = 'TRANSMITTED', external_ref = ?1 WHERE transfer_id = ?2").bind(res.ref, transferId).run();
-      return json({ transfer_id: transferId, status: "TRANSMITTED", provider_status: res.status, rail: b.rail, mode: o.mode, simulated: false, ref: res.ref, recipient: o.recipient, amount_cents: b.amount_cents, currency: from.currency, fintrac_flag: fintrac }, 201);
+      const finalStatus = res.final ?? "TRANSMITTED";
+      await env.DB.prepare("UPDATE ledger_transfers SET status = ?1, external_ref = ?2 WHERE transfer_id = ?3").bind(finalStatus, res.ref, transferId).run();
+      return json({ transfer_id: transferId, status: finalStatus, provider_status: res.status, rail: b.rail, mode: o.mode, simulated: false, ref: res.ref, recipient: o.recipient, amount_cents: b.amount_cents, currency: from.currency, fintrac_flag: fintrac }, 201);
     } catch (e) {
       if (e instanceof ProviderUncertain) {
         return json(
@@ -1309,6 +1561,34 @@ async function railTransfer(req: Request, env: Env): Promise<Response> {
     });
   }
 
+  // ── PAY2: recipient is a Pay2.House account (P2U…); funds leave your Pay2.House account in the same currency
+  if (b.rail === "PAY2") {
+    if (!pay2Configured(env)) throw new HttpError(503, "Pay2.House is not switched on. Paste the key ID, API key, private key and sending account in the console's Providers tab.");
+    const to = b.recipient.trim().toUpperCase();
+    if (!PAY2_ACCOUNT_RE.test(to)) throw new HttpError(422, "PAY2 recipient must be a Pay2.House account number like P2U49984694");
+    const sender = env.PAY2_ACCOUNT_NUMBER!.trim().toUpperCase();
+    if (to === sender) throw new HttpError(422, "Cannot send to the Pay2.House sending account itself");
+    // Look before spending: right account, right currency, enough balance. Nothing is debited until this passes.
+    let wallet: Awaited<ReturnType<typeof pay2Wallet>>;
+    try {
+      wallet = await pay2Wallet(env);
+    } catch (e) {
+      if (e instanceof ProviderUncertain) throw new HttpError(502, `${e.message}. Nothing was debited or sent; try again.`);
+      throw e;
+    }
+    if (wallet.deleted) throw new HttpError(409, `Pay2.House account ${sender} is deleted or blocked`);
+    if (wallet.currency && wallet.currency !== from.currency) throw new HttpError(422, `Currency mismatch: this ledger account is ${from.currency} but Pay2.House account ${sender} holds ${wallet.currency}`);
+    if (wallet.balance !== null && wallet.balance + 1e-9 < b.amount_cents / 100) throw new HttpError(422, `The Pay2.House sending account ${sender} does not have enough balance for this transfer. Nothing was debited.`);
+    const toAccount = `PAY2:${to}`;
+    return liveRail({
+      provider: "Pay2.House",
+      toAccount,
+      mode: "LIVE_PAY2",
+      recipient: toAccount,
+      send: () => pay2Send(env, { recipient: to, amountCents: b.amount_cents, comment: `${transferId}${b.memo ? ` ${b.memo}` : ""}`.slice(0, 100) }),
+    });
+  }
+
   // ── BANK_EFT: recipient is institution-transit-account
   const eft = parseEftRecipient(b.recipient);
   if (!eft) throw new HttpError(422, "BANK_EFT recipient must be III-TTTTT-AAAAAAA (institution-transit-account)");
@@ -1390,9 +1670,15 @@ async function exportLedgerCsv(env: Env, url: URL): Promise<Response> {
 // `wrangler secret put`. They are stored AES-GCM encrypted in D1 (key derived from the vault key),
 // never returned by the API, and used only when the same name is NOT set as a Worker secret/variable.
 
-type ProviderField = { provider: "column" | "lithic" | "vopay"; label: string; secret: boolean; check: (v: string) => string | null; choices?: string[] };
+type ProviderField = { provider: "column" | "lithic" | "vopay" | "pay2"; label: string; secret: boolean; check: (v: string) => string | null; choices?: string[]; multiline?: boolean };
 
 const NO_SPACE = (min: number) => (v: string) => (/^\S+$/.test(v) && v.length >= min && v.length <= 512 ? null : `must be ${min}–512 characters with no spaces`);
+const PEM_KEY = (v: string) => {
+  const t = v.replace(/\\n/g, "\n");
+  if (t.length > 8192) return "is too long to be a private key";
+  if (/ENCRYPTED/.test(t)) return "is passphrase-protected; paste an unencrypted PEM";
+  return /^-----BEGIN (RSA )?PRIVATE KEY-----[\s\S]{100,}-----END (RSA )?PRIVATE KEY-----$/.test(t) ? null : "must be a PEM private key (-----BEGIN PRIVATE KEY----- … -----END PRIVATE KEY-----)";
+};
 const ENV_CHOICE = (v: string) => (v === "production" || v === "sandbox" ? null : "must be production or sandbox");
 const WHSEC = (v: string) => {
   if (!/^whsec_[A-Za-z0-9+/]+={0,2}$/.test(v) || v.length < 20) return "must look like whsec_… (base64)";
@@ -1412,6 +1698,10 @@ const PROVIDER_FIELDS: Record<string, ProviderField> = {
   LITHIC_ENV: { provider: "lithic", label: "Environment (blank = production)", secret: false, choices: ["production", "sandbox"], check: ENV_CHOICE },
   LITHIC_ASA_SECRET: { provider: "lithic", label: "ASA HMAC secret (whsec_…)", secret: true, check: WHSEC },
   LITHIC_WEBHOOK_SECRET: { provider: "lithic", label: "Event subscription secret (whsec_…)", secret: true, check: WHSEC },
+  PAY2_KEY_ID: { provider: "pay2", label: "Key ID (the iss value shown with your key)", secret: false, check: NO_SPACE(3) },
+  PAY2_API_KEY: { provider: "pay2", label: "API key", secret: true, check: NO_SPACE(8) },
+  PAY2_PRIVATE_KEY: { provider: "pay2", label: "Private key (the PEM file from pay2.house/keys)", secret: true, multiline: true, check: PEM_KEY },
+  PAY2_ACCOUNT_NUMBER: { provider: "pay2", label: "Pay2.House account to send from (P2U…)", secret: false, check: (v) => (PAY2_ACCOUNT_RE.test(v.toUpperCase()) ? null : "must look like P2U49984694") },
   VOPAY_ACCOUNT_ID: { provider: "vopay", label: "Account ID", secret: false, check: NO_SPACE(1) },
   VOPAY_API_KEY: { provider: "vopay", label: "API key", secret: true, check: NO_SPACE(3) },
   VOPAY_SHARED_SECRET: { provider: "vopay", label: "Shared secret", secret: true, check: NO_SPACE(3) },
@@ -1498,8 +1788,9 @@ async function listProviders(raw: Env): Promise<Response> {
         label: f.label,
         secret: f.secret,
         choices: f.choices ?? null,
+        multiline: f.multiline ?? false,
         source: fromWorker ? "worker" : v ? "console" : null,
-        hint: !fromWorker && v ? (f.secret ? maskTail(v) : v) : null,
+        hint: !fromWorker && v ? (f.multiline ? "saved" : f.secret ? maskTail(v) : v) : null,
         console_value_shadowed: fromWorker && Boolean(v),
       };
     }),
@@ -1558,7 +1849,7 @@ async function clearProviders(req: Request, raw: Env): Promise<Response> {
 // moves. Console-only. Results carry a state and a plain-English detail, never a credential.
 
 type ConnState = "connected" | "rejected" | "error" | "offline" | "not_configured";
-type ConnResult = { provider: "column" | "lithic" | "vopay"; state: ConnState; environment: "sandbox" | "production" | null; detail: string; live_rail: boolean };
+type ConnResult = { provider: "column" | "lithic" | "vopay" | "pay2"; state: ConnState; environment: "sandbox" | "production" | null; detail: string; live_rail: boolean };
 
 async function readOnlyCall(url: string, init: RequestInit): Promise<{ status: number; data: any } | null> {
   try {
@@ -1647,11 +1938,33 @@ async function testVopay(env: Env): Promise<ConnResult> {
   }
 }
 
+
+async function testPay2(env: Env): Promise<ConnResult> {
+  const live_rail = pay2Configured(env);
+  const missing = ["PAY2_KEY_ID", "PAY2_API_KEY", "PAY2_PRIVATE_KEY", "PAY2_ACCOUNT_NUMBER"].filter((k) => !String((env as any)[k] ?? "").trim());
+  if (missing.length) return { provider: "pay2", state: "not_configured", environment: null, live_rail, detail: `Still needed: ${missing.join(", ")}. Create a key at pay2.house/keys/prepare.` };
+  const acct = env.PAY2_ACCOUNT_NUMBER!.trim().toUpperCase();
+  try {
+    const w = await pay2Wallet(env);
+    if (w.deleted) return { provider: "pay2", state: "error", environment: "production", live_rail, detail: `Key accepted, but account ${acct} is deleted or blocked.` };
+    return { provider: "pay2", state: "connected", environment: "production", live_rail, detail: `Key accepted. Account ${acct} holds ${w.currency ?? "an unknown currency"}. Transfers to other Pay2.House accounts are switched on (there is no sandbox: a transfer moves real money).` };
+  } catch (e) {
+    if (e instanceof ProviderUncertain) return /did not answer/.test(e.message) ? offline("pay2", "production", live_rail) : { provider: "pay2", state: "error", environment: "production", live_rail, detail: e.message };
+    if (e instanceof Pay2Refused) {
+      if (e.providerCode && PAY2_AUTH_CODES.has(e.providerCode)) return { provider: "pay2", state: "rejected", environment: "production", live_rail, detail: `Pay2.House rejected the signature or key (${e.providerCode}). Check the Key ID, API key and that the private key belongs to that key.` };
+      if (e.httpStatus === 401 || e.httpStatus === 403) return { provider: "pay2", state: "rejected", environment: "production", live_rail, detail: `Pay2.House refused access (HTTP ${e.httpStatus}) before checking the key. Its firewall may be blocking this server: ask Pay2.House support to allow it.` };
+      return { provider: "pay2", state: "error", environment: "production", live_rail, detail: `Pay2.House said ${e.providerCode ?? `HTTP ${e.httpStatus}`}${e.providerCode === "ACCOUNT_NOT_FOUND" ? `: it has no account ${acct} under this key.` : "."}` };
+    }
+    if (e instanceof HttpError) return { provider: "pay2", state: "error", environment: "production", live_rail, detail: typeof e.detail === "string" ? e.detail : e.message };
+    throw e;
+  }
+}
+
 async function testProviders(req: Request, env: Env): Promise<Response> {
   const b = ((await req.json().catch(() => ({}))) ?? {}) as any;
-  const all = { column: testColumn, lithic: testLithic, vopay: testVopay } as const;
+  const all = { column: testColumn, lithic: testLithic, vopay: testVopay, pay2: testPay2 } as const;
   const wanted = b.provider === undefined ? (Object.keys(all) as (keyof typeof all)[]) : [b.provider as keyof typeof all];
-  if (wanted.some((w) => !(w in all))) throw new HttpError(422, "provider must be column, lithic or vopay");
+  if (wanted.some((w) => !(w in all))) throw new HttpError(422, "provider must be column, lithic, vopay or pay2");
   const results = await Promise.all(wanted.map((w) => all[w](env)));
   return json({ checked_at: nowIso(), results });
 }
@@ -1906,6 +2219,9 @@ async function health(env: Env): Promise<Response> {
       ach_us: column
         ? { mode: "LIVE_COLUMN_ACH", env: columnEnvName(env), simulated: false, note: "USD ACH credits from your Column bank account." }
         : { mode: "AEGIS_ACH_BRIDGE", simulated: true, ...(columnHasKey(env) ? { hint: "COLUMN_API_KEY is set but COLUMN_BANK_ACCOUNT_ID is missing." } : {}) },
+      pay2: pay2Configured(env)
+        ? { mode: "LIVE_PAY2", simulated: false, note: "Transfers to other Pay2.House accounts (P2U…), in the currency of your sending account." }
+        : { mode: "NOT_CONFIGURED", simulated: false, available: false, ...(pay2HasKeys(env) ? { hint: "Pay2.House keys are saved but the sending account (P2U…) is missing." } : {}) },
       internal_instant: { mode: "INTERNAL_LEDGER", simulated: false },
     },
     webhooks: {
@@ -1956,6 +2272,11 @@ async function route(req: Request, env: Env, rawEnv: Env = env): Promise<Respons
       if (m === "POST" && p === "/v1/admin/providers") return saveProviders(req, rawEnv);
       if (m === "POST" && p === "/v1/admin/providers/clear") return clearProviders(req, rawEnv);
       if (m === "POST" && p === "/v1/admin/providers/test") return testProviders(req, env);
+    }
+    if (m === "POST" && p === "/v1/admin/pay2/reconcile") return reconcilePay2(env);
+    if (m === "POST" && p === "/v1/admin/transfers/resolve") {
+      if (via !== "session") throw new HttpError(403, "Resolving a held transfer is only available from the unlocked console");
+      return resolveTransfer(req, env);
     }
     if (m === "POST" && p === "/v1/admin/accounts/fund") {
       if (via !== "session") throw new HttpError(403, "Funding an account is only available from the unlocked console");
