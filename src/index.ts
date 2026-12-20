@@ -1,5 +1,5 @@
 /**
- * Tidal — Aegis Open-Loop Processor Suite v8.5.2 on Cloudflare Workers + D1.
+ * Tidal — Aegis Open-Loop Processor Suite v8.5.3 on Cloudflare Workers + D1.
  *
  * Port of the FastAPI app.py from the Aegis install script. Same models,
  * same field rules, same ledger semantics; SQLite → D1, httpx → fetch.
@@ -48,7 +48,7 @@ export interface Env {
 }
 
 const APP_TITLE = "Aegis Open-Loop Processor Suite";
-const APP_VERSION = "8.5.2";
+const APP_VERSION = "8.5.3";
 const FINTRAC_THRESHOLD_CENTS = 1_000_000; // $10,000 in 24h
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const UNLOCK_MAX_FAILURES = 5;
@@ -2021,7 +2021,7 @@ async function testPay2(env: Env): Promise<ConnResult> {
   try {
     const w = await pay2Wallet(env);
     if (w.deleted) return { provider: "pay2", state: "error", environment: "production", live_rail, detail: `Key accepted, but account ${acct} is deleted or blocked.` };
-    return { provider: "pay2", state: "connected", environment: "production", live_rail, detail: `Key accepted. Account ${acct} holds ${w.currency ?? "an unknown currency"}. Transfers to other Pay2.House accounts are switched on${env.PAY2_RELAY_URL?.trim() ? ", sent through your relay" : ""} (there is no sandbox: a transfer moves real money).` };
+    return { provider: "pay2", state: "connected", environment: "production", live_rail, detail: `Key accepted. Account ${acct} balance: ${typeof w.balance === "number" && Number.isFinite(w.balance) ? `${w.balance.toFixed(2)} ${w.currency ?? ""}`.trim() : `unknown (${w.currency ?? "currency unknown"})`}. Transfers to other Pay2.House accounts are switched on${env.PAY2_RELAY_URL?.trim() ? ", sent through your relay" : ""} (there is no sandbox: a transfer moves real money).` };
   } catch (e) {
     if (e instanceof ProviderUncertain) return /did not answer/.test(e.message) ? offline("pay2", "production", live_rail) : { provider: "pay2", state: "error", environment: "production", live_rail, detail: e.message };
     if (e instanceof Pay2Refused) {

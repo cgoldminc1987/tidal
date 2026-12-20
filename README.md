@@ -1,4 +1,4 @@
-# Tidal — Aegis Open-Loop Processor Suite (v8.5.2)
+# Tidal — Aegis Open-Loop Processor Suite (v8.5.3)
 
 Accounts, virtual cards, JIT card authorization, Interac / EFT / US ACH / internal rails,
 FINTRAC 24‑hour flags and a CSV ledger, running on **Cloudflare Workers + D1**:
@@ -59,7 +59,7 @@ can change these, so use a PIN you have not shared.
 **Test connection.** Each provider card has a *Test connection* button: one read-only call (Column: read
 the bank account; Lithic: list one card; VoPay: read the balance; Pay2.House: read your sending wallet) that answers CONNECTED, REJECTED,
 PROBLEM or NO ANSWER, says whether the key is sandbox or production, and whether the rail is on. It never
-sends money and never shows a key or balance. **Environment.** Lithic and VoPay each have an Environment
+sends money and never shows a key. (Pay2.House's result does show your wallet balance, so you can see what is really there before funding anything.) **Environment.** Lithic and VoPay each have an Environment
 choice (`production` is the default; `sandbox` uses Lithic's sandbox server / VoPay's test server), so a
 free sandbox key can be switched on without touching a Worker variable.
 
@@ -138,7 +138,7 @@ not talk to Lithic.
 documented API (`/api/transfers/create`). Create a key at `pay2.house/keys/prepare`: it gives you a **Key ID**,
 an **API key** and a **private key (PEM)**. In the Providers tab paste those three, plus the
 **Pay2.House account to send from** (`P2U…`), and save. Test connection reads that wallet (never sends money,
-never shows a balance) and tells you CONNECTED / REJECTED / NO ANSWER.
+shows the wallet balance) and tells you CONNECTED / REJECTED / NO ANSWER.
 
 What it does and does not do:
 

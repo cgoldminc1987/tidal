@@ -189,7 +189,8 @@ ok(!/Attention Required/.test(r.text), "the firewall page body is not echoed");
 await ctl({ gate: null });
 r = await con("POST", "/v1/admin/providers/test", { provider: "pay2" });
 ok(r.body.results[0].state === "connected", "back to connected once the gate is lifted", r.body.results[0]);
-ok((await mockState()).jwtOk >= 1 && !r.text.includes(API_KEY) && !r.text.includes("BEGIN") && !/balance/i.test(r.text), "mock verified the RS256 JWT; result has no key, PEM or balance");
+ok((await mockState()).jwtOk >= 1 && !r.text.includes(API_KEY) && !r.text.includes("BEGIN"), "mock verified the RS256 JWT; result has no key or PEM");
+ok(/balance: 1000\.00 USD/.test(r.body.results[0].detail), "Test connection shows the real wallet balance (read-only)", r.body.results[0]);
 r = await api("POST", "/v1/admin/providers/test", {});
 ok(r.status === 403, "API-key callers cannot run connection tests");
 

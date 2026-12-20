@@ -1,6 +1,6 @@
 {
   "name": "tidal",
-  "version": "8.5.2",
+  "version": "8.5.3",
   "private": true,
   "description": "Tidal \u2014 Aegis Open-Loop Processor Suite on Cloudflare Workers + D1 (accounts, virtual cards, JIT auth, Interac/EFT/internal rails, FINTRAC flags, CSV ledger).",
   "scripts": {
